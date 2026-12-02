@@ -690,6 +690,9 @@ class Configuration:
           If the module exists, it is updated with the new config and restarted.
           Otherwise, it is freshly started.
 
+        An existing input module started with a new config is replaced by a new instance, and so are its tag and
+        variable modules, since they hold the instance of their input module (see _replace_modules).
+
         :param module_id: The id of the module to start.
         :param module_config: The module configuration as a dict.
         :returns: A dict of error messages with the module id (if it exists, otherwise '-') as key.
@@ -724,34 +727,27 @@ class Configuration:
                 if errors:
                     return errors
 
-                # Stop the running instance and wait for it to finish.
-                t = threading.Thread(target=self._stop_module, args=(module_data,), daemon=True,
-                                     name="Stop_{0}".format(module_id))
-                t.start()
-                # Bounded, so a module whose stop routine never returns can not block this call,
-                # and with it the request which triggered it, forever.
-                t.join(timeout=config.STOP_TIMEOUT)
-                if t.is_alive():
-                    logger.error("The stop routine of module '{0}' with the id '{1}' did not return within {2} s."
-                                 .format(module_data.module_name, module_id, config.STOP_TIMEOUT))
-                    self._report_leaked_threads(module_ids=[module_id], timeout=config.STOP_TIMEOUT)
-
                 if module_config is not None:
-                    # Remove the old instance from the data layer.
-                    self._forget_module(module_id)
-
-                # Update the stored configuration.
-                self._configuration = configuration
-                self._configuration_dict = configuration_dict
-
-                # Extract the validated config object for this module and create it.
-                module_configuration = next((m for m in configuration if m.id == module_id), None)
-                if module_configuration is None:
-                    return {module_id: ["Could not find validated configuration for module '{0}'.".format(module_id)]}
-
-                if module_config is not None:
-                    self._create_module(module_config=module_configuration)
+                    # The running instance is replaced by one with the new configuration. If it is an input module,
+                    # its tag and variable modules hold the old instance, so they are replaced along with it.
+                    self._replace_modules(configuration, configuration_dict, {module_id})
                 else:
+                    # Stop the running instance and wait for it to finish.
+                    t = threading.Thread(target=self._stop_module, args=(module_data,), daemon=True,
+                                         name="Stop_{0}".format(module_id))
+                    t.start()
+                    # Bounded, so a module whose stop routine never returns can not block this call,
+                    # and with it the request which triggered it, forever.
+                    t.join(timeout=config.STOP_TIMEOUT)
+                    if t.is_alive():
+                        logger.error("The stop routine of module '{0}' with the id '{1}' did not return within {2} s."
+                                     .format(module_data.module_name, module_id, config.STOP_TIMEOUT))
+                        self._report_leaked_threads(module_ids=[module_id], timeout=config.STOP_TIMEOUT)
+
+                    # Update the stored configuration.
+                    self._configuration = configuration
+                    self._configuration_dict = configuration_dict
+
                     # No new config — restart the existing instance by re-activating it.
                     # The previous start loop runs against this very instance and leaves it only
                     # because active is false. Re-activating while it is still running - a module
@@ -1029,8 +1025,7 @@ class Configuration:
         an unchanged one links to: the removal, since the link would point nowhere, and the addition, since the id
         would still be taken.
 
-        A tag or variable module is created with the instance of its input module and keeps it. It is therefore
-        restarted along with its input module, even if its own configuration did not change.
+        The tag and variable modules of a changed input module are restarted as well, see _replace_modules.
 
         :param content: A string with module descriptions (json or yaml).
         :returns: A dict of error messages with the module id (if it exists, otherwise '-') as key.
@@ -1042,30 +1037,9 @@ class Configuration:
             current = {module.get("id"): module for module in self._configuration_dict}
             updated = {module.get("id"): module for module in configuration_dict}
             # Removed and changed modules.
-            stopped = {module_id for module_id, module in current.items() if updated.get(module_id) != module}
-            # And the tag and variable modules of a changed input module.
-            stopped |= {module.id for module in configuration if getattr(module, "input_module", None) in stopped}
-
-            modules = {module_id: module_data for module_id, module_data in data_layer.module_data.items()
-                       if module_id in stopped}
-            stop_threads = self._spawn_stop_threads(modules)
-            # A changed module is started again under the same id, so its stop routine is waited for first -
-            # bounded, so a module whose stop routine never returns can not block the update forever.
-            deadline = time.monotonic() + config.STOP_TIMEOUT
-            for _, thread in stop_threads:
-                thread.join(timeout=max(0.0, deadline - time.monotonic()))
-            unstopped = [module_id for module_id, thread in stop_threads if thread.is_alive()]
-            if unstopped:
-                logger.error("The stop routine of {0} of {1} module(s) did not return within {2} s: {3}."
-                             .format(len(unstopped), len(stop_threads), config.STOP_TIMEOUT, ", ".join(unstopped)))
-            self._report_leaked_threads(module_ids=list(modules), timeout=config.STOP_TIMEOUT)
-            for module_id in modules:
-                self._forget_module(module_id)
-
-            self._configuration = configuration
-            self._configuration_dict = configuration_dict
-            # Starts every module which is not running, i.e. the new and the restarted ones.
-            self._start()
+            stopped = self._replace_modules(configuration, configuration_dict,
+                                            {module_id for module_id, module in current.items()
+                                             if updated.get(module_id) != module})
             logger.info("Successfully updated the configuration (removed: {0}, restarted: {1}, added: {2})."
                         .format(", ".join(sorted(set(current) - set(updated))) or "-",
                                 ", ".join(sorted(stopped & set(current) & set(updated))) or "-",
@@ -1075,6 +1049,49 @@ class Configuration:
             logger.error("Unexpected error while trying to update the configuration: {0}".format(str(e)),
                          exc_info=config.EXC_INFO)
             return {"-": ["Could not update the configuration: {0}".format(str(e))]}
+
+    def _replace_modules(self, configuration: list[Any], configuration_dict: list[dict],
+                         module_ids: set[str]) -> set[str]:
+        """
+        Stop the given modules, take on the given configuration and start every module of it which is not running -
+        the given ones among them, with their configuration in it, unless it no longer contains them.
+
+        A tag or variable module is created with the instance of its input module and keeps it. The ones of a given
+        input module are therefore replaced along with it, even if their own configuration did not change. They are
+        started from their configuration, like every other replaced module - also if they were stopped with
+        stop_module before.
+
+        A replaced module is started again under the same id, so the stop routines are waited for first. At most
+        config.STOP_TIMEOUT seconds, so a module whose stop routine never returns can not block the call forever.
+
+        :param configuration: The validated configuration to take on.
+        :param configuration_dict: The same configuration as list of dicts.
+        :param module_ids: The ids of the modules to stop.
+        :returns: The ids of the stopped modules: the given ones and the tag and variable modules of them.
+        """
+        module_ids = set(module_ids)
+        module_ids |= {module.id for module in configuration if getattr(module, "input_module", None) in module_ids}
+
+        modules = {module_id: module_data for module_id, module_data in data_layer.module_data.items()
+                   if module_id in module_ids}
+        stop_threads = self._spawn_stop_threads(modules)
+        deadline = time.monotonic() + config.STOP_TIMEOUT
+        for _, thread in stop_threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        unstopped = [module_id for module_id, thread in stop_threads if thread.is_alive()]
+        if unstopped:
+            logger.error("The stop routine of {0} of {1} module(s) did not return within {2} s: {3}."
+                         .format(len(unstopped), len(stop_threads), config.STOP_TIMEOUT, ", ".join(unstopped)))
+            self._report_leaked_threads(module_ids=unstopped, timeout=config.STOP_TIMEOUT)
+        for module_id in modules:
+            self._forget_module(module_id)
+
+        self._configuration = configuration
+        self._configuration_dict = configuration_dict
+        # Creates the modules in the order of their types, so an input module exists before its tag and variable
+        # modules are created with its instance.
+        self._start()
+        return module_ids
 
     @staticmethod
     def _forget_module(module_id: str):

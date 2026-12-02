@@ -322,6 +322,25 @@ class TestStartAndStopModule(AppTestCase):
         instance("source").emit(value=1)
         self.assertTrue(instance("collector").inbox.wait_for(1))
 
+    def test_a_new_configuration_of_an_input_module_restarts_its_tag_and_variable_modules(self):
+        self._load([module_config("client", "inputs.test.client_1", host="plc-7"),
+                    module_config("variable", "inputs.test.client_1.variable", input_module="client",
+                                  links=["collector"]),
+                    module_config("collector", "outputs.test.collector_1")])
+        variable, collector = instance("variable"), instance("collector")
+
+        self.assertEqual(self.configuration.start_module(
+            module_config=module_config("client", "inputs.test.client_1", host="plc-8")), {})
+
+        self.assertIsNot(instance("variable"), variable, "The variable module still holds the stopped client.")
+        self.assertFalse(variable.active)
+        self.assertIs(instance("variable").input_module_instance, instance("client"))
+        self.assertIs(instance("collector"), collector, "A module which does not depend on the client was restarted.")
+        self.assertTrue(wait_for(instance("variable").started.is_set))
+        instance("variable").emit(value=1)
+        self.assertTrue(collector.inbox.wait_for(1))
+        self.assertEqual(collector.inbox.items[0].tags, {"host": "plc-8"})
+
     def test_the_given_id_wins_over_the_one_in_the_configuration(self):
         self._load()
         changed = module_config("whatever", "outputs.test.collector_1", name="renamed")
