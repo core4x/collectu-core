@@ -738,12 +738,7 @@ class Configuration:
 
                 if module_config is not None:
                     # Remove the old instance from the data layer.
-                    if getattr(module_data.configuration, "is_buffer", False):
-                        data_layer.buffer_instance = None
-                    data_layer.module_data.pop(module_id)
-                    for dashboard_module in data_layer.dashboard_modules:
-                        if dashboard_module.configuration.id == module_id:
-                            data_layer.dashboard_modules.remove(dashboard_module)
+                    self._forget_module(module_id)
 
                 # Update the stored configuration.
                 self._configuration = configuration
@@ -1026,23 +1021,77 @@ class Configuration:
 
     def update_configuration(self, content: str) -> dict[str, list[str]]:
         """
-        Update the current configuration. Deleted modules are stopped and new ones are started.
+        Update the current configuration. Removed modules are stopped, new ones are started and changed ones are
+        restarted with their new configuration. Unchanged modules keep running.
+
+        The new configuration is validated as a whole, once, before anything is stopped or started. Removing the
+        changed modules and adding their new versions, each validated on its own, would refuse every changed module
+        an unchanged one links to: the removal, since the link would point nowhere, and the addition, since the id
+        would still be taken.
+
+        A tag or variable module is created with the instance of its input module and keeps it. It is therefore
+        restarted along with its input module, even if its own configuration did not change.
 
         :param content: A string with module descriptions (json or yaml).
         :returns: A dict of error messages with the module id (if it exists, otherwise '-') as key.
         """
-        # First we check if the new configuration is valid.
         configuration, configuration_dict, errors = self.validate_configuration_from_stream(content)
-        if not errors:
-            # Get and remove all changed or removed modules.
-            removed_keys = [old_module.get("id", None) for old_module in self._configuration_dict if
-                            old_module not in [module for module in configuration_dict]]
-            self.remove_modules_from_configuration(removed_keys)
+        if errors:
+            return errors
+        try:
+            current = {module.get("id"): module for module in self._configuration_dict}
+            updated = {module.get("id"): module for module in configuration_dict}
+            # Removed and changed modules.
+            stopped = {module_id for module_id, module in current.items() if updated.get(module_id) != module}
+            # And the tag and variable modules of a changed input module.
+            stopped |= {module.id for module in configuration if getattr(module, "input_module", None) in stopped}
 
-            # Get the configuration of all changed or new modules.
-            new_modules = [module for module in configuration_dict if module not in self._configuration_dict]
-            self.add_modules_to_configuration(json.dumps(new_modules, default=lambda o: o.__dict__))
-        return errors
+            modules = {module_id: module_data for module_id, module_data in data_layer.module_data.items()
+                       if module_id in stopped}
+            stop_threads = self._spawn_stop_threads(modules)
+            # A changed module is started again under the same id, so its stop routine is waited for first -
+            # bounded, so a module whose stop routine never returns can not block the update forever.
+            deadline = time.monotonic() + config.STOP_TIMEOUT
+            for _, thread in stop_threads:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            unstopped = [module_id for module_id, thread in stop_threads if thread.is_alive()]
+            if unstopped:
+                logger.error("The stop routine of {0} of {1} module(s) did not return within {2} s: {3}."
+                             .format(len(unstopped), len(stop_threads), config.STOP_TIMEOUT, ", ".join(unstopped)))
+            self._report_leaked_threads(module_ids=list(modules), timeout=config.STOP_TIMEOUT)
+            for module_id in modules:
+                self._forget_module(module_id)
+
+            self._configuration = configuration
+            self._configuration_dict = configuration_dict
+            # Starts every module which is not running, i.e. the new and the restarted ones.
+            self._start()
+            logger.info("Successfully updated the configuration (removed: {0}, restarted: {1}, added: {2})."
+                        .format(", ".join(sorted(set(current) - set(updated))) or "-",
+                                ", ".join(sorted(stopped & set(current) & set(updated))) or "-",
+                                ", ".join(sorted(set(updated) - set(current))) or "-"))
+            return {}
+        except Exception as e:
+            logger.error("Unexpected error while trying to update the configuration: {0}".format(str(e)),
+                         exc_info=config.EXC_INFO)
+            return {"-": ["Could not update the configuration: {0}".format(str(e))]}
+
+    @staticmethod
+    def _forget_module(module_id: str):
+        """
+        Take a module out of the data layer: its entry, the buffer instance if it is the buffer, and its card on the
+        dashboard. The module has to be stopped by the caller.
+
+        :param module_id: The id of the module.
+        """
+        module_data = data_layer.module_data.pop(module_id, None)
+        if module_data is None:
+            return
+        if getattr(module_data.configuration, "is_buffer", False):
+            data_layer.buffer_instance = None
+        for dashboard_module in [dashboard_module for dashboard_module in data_layer.dashboard_modules
+                                 if dashboard_module.configuration.id == module_id]:
+            data_layer.dashboard_modules.remove(dashboard_module)
 
     def add_modules_to_configuration(self, content: str) -> dict[str, list[str]]:
         """
@@ -1080,16 +1129,9 @@ class Configuration:
         if not errors:
             for module_id in module_ids:
                 if module_id in data_layer.module_data:
-                    # Check if it is a buffer.
-                    if getattr(data_layer.module_data[module_id].configuration, "is_buffer", False):
-                        data_layer.buffer_instance = None
                     threading.Thread(target=self._stop_module, args=(data_layer.module_data[module_id],),
                                      daemon=True, name="Stop_{0}".format(module_id)).start()
-                    data_layer.module_data.pop(module_id)
-
-                    for dashboard_module in data_layer.dashboard_modules:
-                        if dashboard_module.configuration.id == module_id:
-                            data_layer.dashboard_modules.remove(dashboard_module)
+                    self._forget_module(module_id)
             self._configuration = configuration
             self._configuration_dict = configuration_dict
         return errors
