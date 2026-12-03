@@ -322,6 +322,25 @@ class TestStartAndStopModule(AppTestCase):
         instance("source").emit(value=1)
         self.assertTrue(instance("collector").inbox.wait_for(1))
 
+    def test_a_new_configuration_of_an_input_module_restarts_its_tag_and_variable_modules(self):
+        self._load([module_config("client", "inputs.test.client_1", host="plc-7"),
+                    module_config("variable", "inputs.test.client_1.variable", input_module="client",
+                                  links=["collector"]),
+                    module_config("collector", "outputs.test.collector_1")])
+        variable, collector = instance("variable"), instance("collector")
+
+        self.assertEqual(self.configuration.start_module(
+            module_config=module_config("client", "inputs.test.client_1", host="plc-8")), {})
+
+        self.assertIsNot(instance("variable"), variable, "The variable module still holds the stopped client.")
+        self.assertFalse(variable.active)
+        self.assertIs(instance("variable").input_module_instance, instance("client"))
+        self.assertIs(instance("collector"), collector, "A module which does not depend on the client was restarted.")
+        self.assertTrue(wait_for(instance("variable").started.is_set))
+        instance("variable").emit(value=1)
+        self.assertTrue(collector.inbox.wait_for(1))
+        self.assertEqual(collector.inbox.items[0].tags, {"host": "plc-8"})
+
     def test_the_given_id_wins_over_the_one_in_the_configuration(self):
         self._load()
         changed = module_config("whatever", "outputs.test.collector_1", name="renamed")
@@ -439,6 +458,48 @@ class TestChangingTheRunningConfiguration(AppTestCase):
         instance("source").emit(value=1)
         self.assertTrue(collector.inbox.wait_for(1))
         self.assertEqual(collector.inbox.items[0].measurement, "pressure")
+
+    def test_an_update_restarts_a_changed_module_an_unchanged_one_links_to(self):
+        source, collector = instance("source"), instance("collector")
+        updated = [self.INITIAL[0], dict(self.INITIAL[1], description="changed"), self.INITIAL[2]]
+
+        self.assertEqual(self.configuration.update_configuration(json.dumps(updated)), {})
+
+        self.assertEqual(self.configuration.configuration_dict, updated)
+        self.assertIsNot(instance("collector"), collector, "The changed module was not restarted.")
+        self.assertEqual(instance("collector").configuration.description, "changed")
+        self.assertTrue(wait_for(lambda: not collector.active))
+        self.assertIs(instance("source"), source, "An unchanged module was restarted.")
+        instance("source").emit(value=1)
+        self.assertTrue(instance("collector").inbox.wait_for(1), "Nothing arrived at the restarted module.")
+
+    def test_an_update_restarts_the_unchanged_variable_modules_of_a_changed_input_module(self):
+        content = [module_config("client", "inputs.test.client_1", host="plc-7"),
+                   module_config("variable", "inputs.test.client_1.variable", input_module="client",
+                                 links=["collector"]),
+                   module_config("collector", "outputs.test.collector_1")]
+        self.assertEqual(self.configuration.load_configuration_from_stream(json.dumps(content)), {})
+        variable, collector = instance("variable"), instance("collector")
+        updated = [dict(content[0], host="plc-8"), *content[1:]]
+
+        self.assertEqual(self.configuration.update_configuration(json.dumps(updated)), {})
+
+        self.assertEqual(self.configuration.configuration_dict, updated)
+        self.assertIsNot(instance("variable"), variable, "The variable module still holds the stopped client.")
+        self.assertIs(instance("variable").input_module_instance, instance("client"))
+        self.assertIs(instance("collector"), collector, "An unchanged module was restarted.")
+        self.assertTrue(wait_for(instance("variable").started.is_set))
+        instance("variable").emit(value=1)
+        self.assertTrue(collector.inbox.wait_for(1))
+        self.assertEqual(collector.inbox.items[0].tags, {"host": "plc-8"})
+
+    def test_an_update_without_changes_restarts_nothing(self):
+        modules = {module_id: module_data.instance for module_id, module_data in data_layer.module_data.items()}
+
+        self.assertEqual(self.configuration.update_configuration(json.dumps(self.INITIAL)), {})
+
+        self.assertEqual({module_id: module_data.instance for module_id, module_data in data_layer.module_data.items()},
+                         modules)
 
     def test_an_invalid_update_changes_nothing(self):
         modules = dict(data_layer.module_data)
