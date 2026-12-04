@@ -114,6 +114,16 @@ class TestCallLinks(GlobalStateTestCase):
             source._call_links(_data(1, measurement=measurement))
         self._assert_nothing_forwarded(source)
 
+    def test_none_is_not_forwarded(self):
+        """
+        None is what a processor returns to drop a data object, so a module passing it on forwards nothing instead of
+        failing on it.
+        """
+        self._target()
+        source = self._source()
+        source._call_links(None)
+        self._assert_nothing_forwarded(source)
+
     def test_a_module_which_was_removed_forwards_nothing(self):
         """
         A thread outliving the stop of its module can not be killed, but it must not feed data into a configuration

@@ -932,10 +932,11 @@ class AbstractModule(ABC):
         self._stop_workers()
         self._release_event_loop()
 
-    def _call_links(self, data: models.Data):
+    def _call_links(self, data: Optional[models.Data]):
         """
         Calls all links of the module.
         The linked module is only called if self.active is true.
+        Nothing is forwarded for None or a data object without a measurement: both mean the data object was dropped.
 
         When worker_count_per_link > 0, submits data to the persistent round-robin worker pool.
 
@@ -946,7 +947,7 @@ class AbstractModule(ABC):
         """
         if not self.active or not data_layer.running:
             return
-        if not data.measurement.strip():
+        if data is None or not data.measurement.strip():
             return
 
         # A thread which outlives the stop routine of its module - a module which ignores
