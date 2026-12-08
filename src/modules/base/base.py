@@ -33,6 +33,29 @@ class DynamicVariableException(Exception):
     pass
 
 
+def describe_module(module_id: str) -> str:
+    """
+    Names a module in log messages: its id, followed by its module name and the name the user gave it, if any.
+    E.g. "'mu4ckw9ykcfmkdksdg' (inputs.general.user_input_1)" or "'mu4ckw9ykcfmkdksdg' (inputs.general.user_input_1,
+    'Line 1')".
+
+    The id alone tells the user little, but it is what other modules refer to. A module which is not in the data
+    layer (not yet, or no longer) is named by its id alone. Never raises, since it is used while logging errors.
+
+    :param module_id: The id of the module.
+    :returns: The description of the module.
+    """
+    module_entry = data_layer.module_data.get(module_id)
+    module_name = getattr(module_entry, "module_name", None)
+    if not module_name:
+        return f"'{module_id}'"
+    details = [str(module_name)]
+    name = getattr(getattr(module_entry, "configuration", None), "name", None)
+    if name:
+        details.append(f"'{name}'")
+    return f"'{module_id}' ({', '.join(details)})"
+
+
 class QueueMonitor:
     """
     Logs how full a queue is and how long its workers are busy - once per change, not once per data object.
@@ -55,14 +78,16 @@ class QueueMonitor:
       config.SLOW_WORKER_TIMEOUT. Re-armed once every worker reported as slow was seen idle again.
     """
 
-    def __init__(self, logger: logging.Logger, name: str, hint: str = ""):
+    def __init__(self, logger: logging.Logger, name: str | Callable[[], str], hint: str = ""):
         """
         :param logger: The logger instance of the module the queue belongs to.
         :param name: Whom the queue is for, e.g. "linked module 'id'". Used in the log messages.
+            A callable is asked each time a message is logged, e.g. for a linked module whose module name is
+            only known once it was added to the data layer.
         :param hint: An optional explanation appended to the warning and error messages about the queue.
         """
         self.logger = logger
-        self.name = name
+        self._name = name
         self.hint = f" {hint}" if hint else ""
         self._lock = threading.Lock()
         """Guards the state below."""
@@ -74,6 +99,13 @@ class QueueMonitor:
         """The number of data objects dropped since the queue became full. Zero while it is not full."""
         self._slow_workers: set[Hashable] = set()
         """The workers reported as slow, which were not seen idle since."""
+
+    @property
+    def name(self) -> str:
+        """
+        Whom the queue is for, as used in the log messages.
+        """
+        return self._name() if callable(self._name) else self._name
 
     def update(self, size: int, key: Hashable = None):
         """
@@ -194,7 +226,7 @@ class ModuleWorker:
         self.logger = logger
         self.forward_latest_data_only = forward_latest_data_only
         self.monitor: QueueMonitor = monitor if monitor is not None else QueueMonitor(
-            logger=logger, name=f"linked module '{module_id}'")
+            logger=logger, name=lambda: f"linked module {describe_module(module_id)}")
         """Logs how full the queue is and how long the worker is busy."""
 
         # Slow-worker tracking (shared by both modes, written only by the worker thread).
@@ -302,7 +334,7 @@ class ModuleWorker:
                     self.processing_since = time.monotonic()  # Mark start.
                     linked.instance.run(data)
             except Exception as e:
-                self.logger.error(f"Could not execute linked module '{self.module_id}': {e}",
+                self.logger.error(f"Could not execute linked module {describe_module(self.module_id)}: {e}",
                                   exc_info=config.EXC_INFO)
             finally:
                 self.processing_since = None  # Always clear, even on exception.
@@ -322,8 +354,9 @@ class ModuleWorker:
             if self.stop_deadline is not None and time.monotonic() >= self.stop_deadline:
                 dropped = self._discard_backlog()
                 if dropped:
-                    self.logger.warning(f"Worker for linked module '{self.module_id}' could not work off its "
-                                        f"backlog within the stop timeout. Dropping {dropped} data object(s).")
+                    self.logger.warning(f"Worker for linked module {describe_module(self.module_id)} could not "
+                                        f"work off its backlog within the stop timeout. "
+                                        f"Dropping {dropped} data object(s).")
                     self._record_drop(dropped)
                 break
             data = self.queue.get()
@@ -335,7 +368,7 @@ class ModuleWorker:
                     self.processing_since = time.monotonic()  # Mark start.
                     linked.instance.run(data)
             except Exception as e:
-                self.logger.error(f"Could not execute linked module '{self.module_id}': {e}",
+                self.logger.error(f"Could not execute linked module {describe_module(self.module_id)}: {e}",
                                   exc_info=config.EXC_INFO)
             finally:
                 self.processing_since = None  # Always clear, even on exception.
@@ -795,9 +828,10 @@ class AbstractModule(ABC):
         while self.active and input_module_instance.active and not started.wait(timeout=1):
             waited += 1
             if waited >= config.START_TIMEOUT:
-                self.logger.warning("The input module '{0}' did not report to be ready within {1} s. "
+                self.logger.warning("The input module {0} did not report to be ready within {1} s. "
                                     "Starting anyway."
-                                    .format(input_module_instance.configuration.id, config.START_TIMEOUT))
+                                    .format(describe_module(input_module_instance.configuration.id),
+                                            config.START_TIMEOUT))
                 return False
         return started.is_set()
 
@@ -870,7 +904,7 @@ class AbstractModule(ABC):
         :param worker_count: The number of workers to create.
         :returns: The started workers.
         """
-        monitor = QueueMonitor(logger=self.logger, name=f"linked module '{module_id}'")
+        monitor = QueueMonitor(logger=self.logger, name=lambda: f"linked module {describe_module(module_id)}")
         return [
             ModuleWorker(
                 configuration_id=self.configuration.id,
@@ -992,15 +1026,15 @@ class AbstractModule(ABC):
             # Add newly linked modules.
             for module_id in current_links - existing:
                 if worker_count == 0:
-                    self.logger.info(f"Detected new link to module '{module_id}'. Using spawn mode.")
+                    self.logger.info(f"Detected new link to module {describe_module(module_id)}. Using spawn mode.")
                 else:
-                    self.logger.info(f"Detected new link to module '{module_id}'. Starting worker.")
+                    self.logger.info(f"Detected new link to module {describe_module(module_id)}. Starting worker.")
                 self._workers[module_id] = []
 
             # Remove workers for unlinked modules.
             removed = {}
             for module_id in existing - current_links:
-                self.logger.info(f"Detected removed link to module '{module_id}'. Stopping worker.")
+                self.logger.info(f"Detected removed link to module {describe_module(module_id)}. Stopping worker.")
                 removed[module_id] = self._workers.pop(module_id)
                 self._worker_index.pop(module_id, None)
 
@@ -1059,7 +1093,8 @@ class AbstractModule(ABC):
                 except KeyError as e:
                     self.logger.error("Could not find linked module '{0}' in the module data.".format(module_id))
                 except Exception as e:
-                    self.logger.error("Could not execute linked module '{0}': {1}".format(module_id, str(e)),
+                    self.logger.error("Could not execute linked module {0}: {1}"
+                                      .format(describe_module(module_id), str(e)),
                                       exc_info=config.EXC_INFO)
             else:
                 # Persistent-worker mode: round-robin dispatch.

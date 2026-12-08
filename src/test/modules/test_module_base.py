@@ -13,7 +13,7 @@ import data_layer
 import models
 from configuration import Configuration
 from metrics import metrics_registry, data_context_map, _DataContext
-from modules.base.base import AbstractModule, ModuleWorker, QueueMonitor
+from modules.base.base import AbstractModule, ModuleWorker, QueueMonitor, describe_module
 from modules.base.outputs.base import AbstractOutputModule
 from modules.base.processors.base import AbstractProcessorModule
 
@@ -221,6 +221,46 @@ class TestQueueMonitor(_GlobalState):
             self.monitor.update_worker(key=second, busy_for=1.0)  # Below the threshold.
             self.monitor.update_worker(key=second, busy_for=61.0)
         self.assertEqual(len(logs.records), 2)
+
+
+class TestDescribeModule(_GlobalState):
+    """
+    Log messages about another module name it by its id, its module name and the name the user gave it,
+    since the id alone tells the user little.
+    """
+
+    @staticmethod
+    def _register(module_id: str, module_name: str, name: str = ""):
+        data_layer.module_data[module_id] = SimpleNamespace(
+            module_name=module_name, configuration=SimpleNamespace(id=module_id, name=name), instance=None)
+
+    def test_module_name_and_user_name(self):
+        self._register("mu4ckw9ykcfmkdksdg", "inputs.general.user_input_1", name="Line 1")
+        self.assertEqual(describe_module("mu4ckw9ykcfmkdksdg"),
+                         "'mu4ckw9ykcfmkdksdg' (inputs.general.user_input_1, 'Line 1')")
+
+    def test_without_user_name(self):
+        self._register("mu4ckw9ykcfmkdksdg", "inputs.general.user_input_1")
+        self.assertEqual(describe_module("mu4ckw9ykcfmkdksdg"),
+                         "'mu4ckw9ykcfmkdksdg' (inputs.general.user_input_1)")
+
+    def test_unknown_module_is_named_by_its_id(self):
+        self.assertEqual(describe_module("missing"), "'missing'")
+        data_layer.module_data["bare"] = SimpleNamespace(instance=None)
+        self.assertEqual(describe_module("bare"), "'bare'")
+
+    def test_link_is_named_once_its_module_is_registered(self):
+        # The workers of a link are created with the first data object, which may come before the linked
+        # module was added to the data layer.
+        logger = logging.getLogger("test.describe_module")
+        worker = ModuleWorker(configuration_id="source", module_id="target", logger=logger)
+        self.addCleanup(worker.stop, timeout=1)
+        self._register("target", "outputs.test", name="Archive")
+        with self.assertLogs(logger, level="WARNING") as logs:
+            worker.monitor.update_worker(key=worker, busy_for=61.0)
+        self.assertEqual(logs.records[0].getMessage(),
+                         "Worker for linked module 'target' (outputs.test, 'Archive') has been processing for 61.0s "
+                         "(threshold: 60s). Downstream module may be blocked or overloaded.")
 
 
 class TestDropsAreRecorded(_GlobalState):
