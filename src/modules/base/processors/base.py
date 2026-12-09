@@ -176,8 +176,6 @@ class AbstractProcessorModule(AbstractModule):
                 self._metrics.record_link_wait(time.monotonic() - ctx.link_ts)
             self._metrics.record_received()
 
-            # Set the current data object.
-            self.current_input_data = data
             # Validate the field input data.
             self._validate_data(data=data)
 
@@ -201,6 +199,9 @@ class AbstractProcessorModule(AbstractModule):
                 # Non-thread-safe: run synchronously on the calling thread.
                 # There is no queue to hold the data, so we wait here for the module to be ready.
                 self._await_started()
+                # Set the current data object for dynamic variables. A thread safe module has its queue worker set it
+                # instead, since a data object which is only queued must not replace the one _run works on.
+                self.current_input_data = data
                 t0 = time.monotonic()
                 original_data = data
                 data = self._invoke(self._run, data)

@@ -267,6 +267,31 @@ class TestProcessorModule(GlobalStateTestCase):
         self.assertNotIn(threading.get_ident(), processor.threads, "_run was called on the calling thread.")
         self.assertTrue(wait_for(lambda: self.forwarded.call_count == 20))
 
+    def test_a_thread_safe_processor_resolves_local_variables_against_the_data_object_it_processes(self):
+        class Resolving(_Processor):
+            def __init__(self, configuration, thread_safe: bool = False):
+                super().__init__(configuration=configuration, thread_safe=thread_safe)
+                self.running = threading.Event()
+                self.proceed = threading.Event()
+
+            def _run(self, data: models.Data) -> models.Data:
+                self.running.set()
+                self.proceed.wait(TIMEOUT)
+                self.inbox.append(self._dyn("${local.value}"))
+                return data
+
+        processor = self._processor(Resolving, thread_safe=True)
+        self.addCleanup(_deactivate, processor)
+
+        processor.run(_data(1))
+        self.assertTrue(processor.running.wait(TIMEOUT))
+        # Arrives while _run is still busy with the first data object, so it waits in the queue.
+        processor.run(_data(2))
+        processor.proceed.set()
+
+        self.assertTrue(processor.inbox.wait_for(2))
+        self.assertEqual(processor.inbox.items, [1, 2], "A queued data object was resolved instead.")
+
 
 def _deactivate(module):
     """
