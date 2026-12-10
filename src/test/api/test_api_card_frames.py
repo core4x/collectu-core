@@ -8,8 +8,6 @@ import os
 import struct
 import unittest
 
-import numpy
-
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 try:
@@ -31,6 +29,18 @@ def decode(frame: bytes) -> tuple[dict, list[bytes]]:
     (length,) = struct.unpack_from("<I", frame, 0)
     header = json.loads(frame[4:4 + length].decode("utf-8"))
     return header, [frame[offset:offset + size] for offset, size in header["attachments"]]
+
+
+class Array:
+    """
+    An array as the encoder reads one: what a numpy array offers, without numpy, which the Core does not require.
+    """
+
+    def __init__(self, dtype: str, shape: tuple, data: bytes):
+        self.dtype, self.shape, self._data = dtype, shape, data
+
+    def tobytes(self) -> bytes:
+        return self._data
 
 
 @unittest.skipUnless(api_available, "The interface submodule is not available.")
@@ -76,15 +86,24 @@ class TestCardFrames(unittest.TestCase):
         self.assertEqual([chunk["audio"] for chunk in header["payload"]["chunks"]], [{"$bin": 0}, {"$bin": 1}])
         self.assertEqual(attachments, [first, second])
 
-    def test_bytes_and_numpy_arrays_are_sent_as_their_bytes(self):
-        array = numpy.arange(12, dtype=numpy.float32).reshape(4, 3)
-        payload = {"id": "custom", "type": "custom", "raw": b"\x00\x01\x02", "array": array}
+    def test_bytes_and_arrays_are_sent_as_their_bytes(self):
+        values = struct.pack("<12f", *range(12))
+        payload = {"id": "custom", "type": "custom", "raw": b"\x00\x01\x02", "array": Array("float32", (4, 3), values)}
 
         header, attachments = decode(encode_card_frame(payload, 1))
 
         self.assertEqual(header["payload"]["raw"], {"$bin": 0})
         self.assertEqual(header["payload"]["array"], {"$bin": 1, "dtype": "float32", "shape": [4, 3]})
-        self.assertEqual(attachments, [b"\x00\x01\x02", array.tobytes()])
+        self.assertEqual(attachments, [b"\x00\x01\x02", values])
+
+    def test_a_single_value_with_a_dtype_is_sent_as_its_text(self):
+        # Such as a numpy scalar a model puts into a data object.
+        value = Array("float32", (), struct.pack("<f", 0.5))
+
+        header, attachments = decode(encode_card_frame({"id": "text", "type": "text", "value": value}, 1))
+
+        self.assertEqual(header["payload"]["value"], str(value))
+        self.assertEqual(attachments, [])
 
     def test_every_attachment_starts_aligned_to_8_bytes(self):
         payload = {"id": "custom", "type": "custom", "a": b"\x01" * 3, "b": b"\x02" * 5, "c": b"\x03" * 8}
