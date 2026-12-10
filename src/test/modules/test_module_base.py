@@ -232,7 +232,7 @@ class TestDescribeModule(_GlobalState):
     @staticmethod
     def _register(module_id: str, module_name: str, name: str = ""):
         data_layer.module_data[module_id] = SimpleNamespace(
-            module_name=module_name, configuration=SimpleNamespace(id=module_id, name=name), instance=None)
+            configuration=SimpleNamespace(id=module_id, module_name=module_name, name=name))
 
     def test_module_name_and_user_name(self):
         self._register("mu4ckw9ykcfmkdksdg", "inputs.general.user_input_1", name="Line 1")
@@ -246,7 +246,7 @@ class TestDescribeModule(_GlobalState):
 
     def test_unknown_module_is_named_by_its_id(self):
         self.assertEqual(describe_module("missing"), "'missing'")
-        data_layer.module_data["bare"] = SimpleNamespace(instance=None)
+        data_layer.module_data["bare"] = SimpleNamespace()
         self.assertEqual(describe_module("bare"), "'bare'")
 
     def test_link_is_named_once_its_module_is_registered(self):
@@ -275,7 +275,7 @@ class TestDropsAreRecorded(_GlobalState):
         self.logger = logging.getLogger("test.module_worker")
         self.target = _BlockingModule()
         self.addCleanup(self.target.release.set)
-        data_layer.module_data["target"] = SimpleNamespace(instance=self.target, latest_data=None)
+        data_layer.module_data["target"] = self.target
         metrics_registry.register(module_id="target", module_name="outputs.test")
 
     def _busy_worker(self, forward_latest_data_only: bool = False) -> ModuleWorker:
@@ -323,7 +323,7 @@ class TestDropsAreRecorded(_GlobalState):
         self.assertEqual(self._drops("target"), 3)
 
     def _assert_full_module_queue(self, module):
-        data_layer.module_data[module.configuration.id] = SimpleNamespace(instance=module, latest_data=None)
+        data_layer.module_data[module.configuration.id] = module
         # Without a queue worker, nothing works the queue off.
         with mock.patch.object(module._queue_worker, "start"), self.assertLogs(module.logger, level="ERROR") as logs:
             for _ in range(config.STOP_LIMIT + 3):
@@ -357,7 +357,7 @@ class TestMetricsBookkeeping(_GlobalState):
 
     def test_only_forwarded_data_ends_a_flow(self):
         module = _Module(SimpleNamespace(id="sink", module_name="processors.test", active=True, links=[]))
-        data_layer.module_data["sink"] = SimpleNamespace(instance=module, latest_data=None)
+        data_layer.module_data["sink"] = module
 
         module._call_links(self._data())
         self.assertEqual(metrics_registry.snapshot()["flows"], {})
@@ -377,17 +377,14 @@ class TestRestartInPlace(_GlobalState):
     """
 
     @staticmethod
-    def _register(instance) -> SimpleNamespace:
-        entry = SimpleNamespace(instance=instance, configuration=instance.configuration,
-                                module_name=instance.configuration.module_name, latest_data=None)
-        data_layer.module_data[instance.configuration.id] = entry
-        return entry
+    def _register(module):
+        data_layer.module_data[module.configuration.id] = module
 
     @staticmethod
-    def _reactivate(entry: SimpleNamespace):
+    def _reactivate(module):
         """The part of Configuration.start_module which restarts a stopped module in place."""
-        entry.instance.active = True
-        Configuration._start_module(entry)
+        module.active = True
+        Configuration._start_module(module)
 
     @staticmethod
     def _threads(name: str) -> list[str]:
@@ -406,7 +403,7 @@ class TestRestartInPlace(_GlobalState):
     def _target() -> _Recorder:
         """Registers a linked module with the id 'target', which records what it receives."""
         target = _Recorder()
-        data_layer.module_data["target"] = SimpleNamespace(instance=SimpleNamespace(active=True, run=target.record))
+        data_layer.module_data["target"] = SimpleNamespace(active=True, run=target.record)
         return target
 
     def test_link_workers_are_recreated(self):
@@ -417,15 +414,15 @@ class TestRestartInPlace(_GlobalState):
                 source = _Module(SimpleNamespace(id=source_id, module_name="inputs.test", active=True,
                                                  links=["target"], worker_count_per_link=2,
                                                  forward_latest_data_only=latest_only))
-                entry = self._register(source)
+                self._register(source)
                 self.addCleanup(source.stop)
 
                 source._call_links(self._data(1))
                 self.assertTrue(target.wait_for(1))
-                Configuration._stop_module(entry)
+                Configuration._stop_module(source)
                 self.assertEqual(self._threads(f"Link_{source_id}_to_"), [])
 
-                self._reactivate(entry)
+                self._reactivate(source)
                 source._call_links(self._data(2))
                 self.assertTrue(target.wait_for(2), "Nothing was forwarded after the restart.")
                 self.assertEqual(target.values, [1, 2])
@@ -458,7 +455,7 @@ class TestRestartInPlace(_GlobalState):
                 with self.subTest(module=cls.__name__, old_worker_left=old_worker_left):
                     module_id = f"{cls.__name__}_{int(old_worker_left)}"
                     module = cls(SimpleNamespace(id=module_id, module_name="test.module", active=True, links=[]))
-                    entry = self._register(module)
+                    self._register(module)
                     self.addCleanup(self._deactivate, module)
                     module.started.set()
                     module.run(self._data(1))
@@ -466,16 +463,16 @@ class TestRestartInPlace(_GlobalState):
                     old_worker = module._queue_worker._thread
 
                     if old_worker_left:
-                        Configuration._stop_module(entry)
+                        Configuration._stop_module(module)
                         old_worker.join(timeout=5)
                         self.assertFalse(old_worker.is_alive(), "The queue worker did not leave after the stop.")
-                        self._reactivate(entry)
+                        self._reactivate(module)
                     else:
                         # Keeps the queue worker from noticing the stop before the module is active again.
                         with module._queue_worker._lock:
-                            Configuration._stop_module(entry)
-                            entry.instance.active = True
-                        Configuration._start_module(entry)
+                            Configuration._stop_module(module)
+                            module.active = True
+                        Configuration._start_module(module)
 
                     module.run(self._data(2))
                     self.assertTrue(module.recorder.wait_for(2), "Nothing was processed after the restart.")
@@ -489,18 +486,18 @@ class TestRestartInPlace(_GlobalState):
             with self.subTest(module=cls.__name__):
                 module = cls(SimpleNamespace(id=cls.__name__, module_name="test.module", active=True, links=[]))
                 module.started = _WatchedEvent()
-                entry = self._register(module)
+                self._register(module)
                 self.addCleanup(self._deactivate, module)
                 module.run(self._data(1))  # The module never reported to be ready, so the data waits.
                 worker = module._queue_worker._thread
                 self.assertTrue(module.started.awaited.wait(timeout=5), "The queue worker did not wait for readiness.")
 
-                Configuration._stop_module(entry)
+                Configuration._stop_module(module)
                 worker.join(timeout=5)
                 self.assertFalse(worker.is_alive(), "The queue worker did not leave after the stop.")
                 self.assertEqual(module.recorder.values, [], "Data was processed without the module being ready.")
 
-                self._reactivate(entry)
+                self._reactivate(module)
                 module.run(self._data(2))
                 self.assertTrue(module.recorder.wait_for(2), "Nothing was processed after the restart.")
                 self.assertEqual(module.recorder.values, [1, 2])
@@ -512,7 +509,7 @@ class TestRestartInPlace(_GlobalState):
             with self.subTest(module=cls.__name__):
                 module = cls(SimpleNamespace(id=cls.__name__, module_name="test.module", active=True, links=[]))
                 module.recorder = _Recorder(delay=0.0005)
-                entry = self._register(module)
+                self._register(module)
                 self.addCleanup(self._deactivate, module)
                 module.started.set()
                 done = threading.Event()
@@ -529,9 +526,9 @@ class TestRestartInPlace(_GlobalState):
                     producer.start()
                 try:
                     for _ in range(25):
-                        Configuration._stop_module(entry)
+                        Configuration._stop_module(module)
                         time.sleep(random.uniform(0, 0.005))
-                        self._reactivate(entry)
+                        self._reactivate(module)
                         time.sleep(random.uniform(0, 0.005))
                 finally:
                     done.set()

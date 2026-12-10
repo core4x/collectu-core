@@ -63,8 +63,7 @@ class TestUserInputUser(GlobalStateTestCase):
         self.client = TestClient(self.app, base_url="https://testserver")
         self.asks = AsksForTheUser()
         self.does_not_ask = DoesNotAsk()
-        data_layer.module_data = {"asks": types.SimpleNamespace(instance=self.asks),
-                                  "does_not_ask": types.SimpleNamespace(instance=self.does_not_ask)}
+        data_layer.module_data = {"asks": self.asks, "does_not_ask": self.does_not_ask}
 
     def _as(self, caller):
         self.app.dependency_overrides[deps.get_identity] = lambda: caller

@@ -61,19 +61,19 @@ class TestCallLinks(GlobalStateTestCase):
     def _source(self, links=("target",), module_id: str = "source", **parameters) -> _Module:
         source = _Module(SimpleNamespace(**{"id": module_id, "module_name": "inputs.test.source_1.variable",
                                             "active": True, "links": list(links), **parameters}))
-        data_layer.module_data[module_id] = SimpleNamespace(instance=source, latest_data=None)
+        data_layer.module_data[module_id] = source
         self.addCleanup(source.stop)
         return source
 
     @staticmethod
     def _target(module_id: str = "target", **kwargs) -> _Target:
         target = _Target(**kwargs)
-        data_layer.module_data[module_id] = SimpleNamespace(instance=target, latest_data=None)
+        data_layer.module_data[module_id] = target
         return target
 
     def _assert_nothing_forwarded(self, source: _Module):
         self.assertEqual(source._workers, {"target": []}, "Workers were created for the data object.")
-        self.assertIsNone(data_layer.module_data[source.configuration.id].latest_data)
+        self.assertIsNone(source.last_data)
 
     def test_each_linked_module_gets_a_copy_of_its_own(self):
         first, second = self._target("first"), self._target("second")
@@ -87,11 +87,11 @@ class TestCallLinks(GlobalStateTestCase):
         self.assertTrue(all(copy is not data for copy in received))
         self.assertIsNot(received[0], received[1])
 
-    def test_the_forwarded_data_is_the_latest_data_of_the_module(self):
+    def test_the_forwarded_data_is_the_last_data_of_the_module(self):
         self._target()
-        data = _data(1)
-        self._source()._call_links(data)
-        self.assertIs(data_layer.module_data["source"].latest_data, data)
+        data, source = _data(1), self._source()
+        source._call_links(data)
+        self.assertIs(source.last_data, data)
 
     def test_nothing_is_forwarded_while_the_module_is_inactive(self):
         self._target()
@@ -139,7 +139,7 @@ class TestCallLinks(GlobalStateTestCase):
     def test_a_module_replaced_by_a_newer_instance_forwards_nothing(self):
         self._target()
         source = self._source()
-        data_layer.module_data["source"].instance = _Module(source.configuration)
+        data_layer.module_data["source"] = _Module(source.configuration)
         source._call_links(_data(1))
         self.assertEqual(source._workers, {"target": []})
 
@@ -256,7 +256,7 @@ class TestCallLinks(GlobalStateTestCase):
 
     def test_the_flow_is_handed_on_from_module_to_module(self):
         middle, target = _Target(), self._target()
-        data_layer.module_data["middle"] = SimpleNamespace(instance=middle, latest_data=None)
+        data_layer.module_data["middle"] = middle
         source = self._source(links=["middle"])
         hop = self._source(links=["target"], module_id="hop")
 

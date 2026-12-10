@@ -157,8 +157,8 @@ def check_git_access_token() -> bool:
         logger.error("Could not prepare SSH key from git access token. Try to run app as root. Error was: {0}"
                      .format(str(e)), exc_info=config.EXC_INFO)
         return False
-    # GitHub's published host keys as the only known hosts. This used to trust any server on first use - and with
-    # /dev/null as the known hosts, on every use - so whoever could answer in GitHub's place was GitHub.
+    # GitHub's published host keys as the only known hosts: trusting any server on first use - or, with /dev/null as
+    # the known hosts, on every use - would make whoever could answer in GitHub's place GitHub.
     known_hosts = Path(config.GITHUB_KNOWN_HOSTS_FILE).resolve()
     if not known_hosts.is_file():
         logger.error("The known hosts of GitHub ({0}) are missing, so the interface submodule cannot be updated."

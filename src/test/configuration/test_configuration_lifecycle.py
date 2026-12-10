@@ -7,12 +7,17 @@ import json
 import threading
 import time
 import unittest
+from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Optional
 from unittest import mock
 
 # Internal imports.
 import data_layer
-from configuration import Configuration
+import models
+from configuration import Configuration, register_card
+from modules.base.base import AbstractModule
+from modules.base.processors.base import AbstractProcessorModule
 from metrics import metrics_registry
 from test.helpers import (TIMEOUT, AppTestCase, Client, ClientTag, Collector, GlobalStateTestCase, instance,
                           module_config, wait_for)
@@ -173,11 +178,17 @@ class TestPipeline(AppTestCase):
         self.assertTrue(instance("collector").inbox.wait_for(1))
         self.assertEqual(instance("collector").inbox.items[0].tags, {"host": "plc-9"})
 
+    def test_the_data_layer_holds_the_running_modules_themselves(self):
+        self._load(PIPELINE)
+
+        self.assertEqual(set(data_layer.module_data), {module["id"] for module in PIPELINE})
+        self.assertTrue(all(isinstance(module, AbstractModule) for module in data_layer.module_data.values()))
+
     def test_stopping_ends_every_module(self):
         self._load(PIPELINE)
         instance("source").emit(value=1)
         self.assertTrue(instance("collector").inbox.wait_for(1))
-        modules = {module_id: entry.instance for module_id, entry in data_layer.module_data.items()}
+        modules = dict(data_layer.module_data)
 
         self.configuration.stop()
 
@@ -494,12 +505,11 @@ class TestChangingTheRunningConfiguration(AppTestCase):
         self.assertEqual(collector.inbox.items[0].tags, {"host": "plc-8"})
 
     def test_an_update_without_changes_restarts_nothing(self):
-        modules = {module_id: module_data.instance for module_id, module_data in data_layer.module_data.items()}
+        modules = dict(data_layer.module_data)
 
         self.assertEqual(self.configuration.update_configuration(json.dumps(self.INITIAL)), {})
 
-        self.assertEqual({module_id: module_data.instance for module_id, module_data in data_layer.module_data.items()},
-                         modules)
+        self.assertEqual(data_layer.module_data, modules)
 
     def test_an_invalid_update_changes_nothing(self):
         modules = dict(data_layer.module_data)
@@ -618,6 +628,7 @@ class TestStartRoutine(AppTestCase):
                         module_config("collector", "outputs.test.collector_1"),
                         module_config("idle", "outputs.test.collector_1", active=False)])
             self.assertTrue(wait_for(lambda: self._state("client") == ("retrying", "Connection refused.")))
+            self.assertEqual(instance("client").start_error, "Connection refused.")
             self.assertEqual(self._state("collector"), ("running", None))
             self.assertEqual(self._state("idle"), ("stopped", None))
             self.assertEqual(self.configuration.module_states()[1],
@@ -868,6 +879,100 @@ class TestStopWithAModuleWhichDoesNotStop(AppTestCase):
 
         self.assertIn("did not return within 0.3 s: collector.", "\n".join(logs.output))
         self.assertEqual(data_layer.module_data, {})
+
+
+class _Card(AbstractProcessorModule):
+    """
+    A processor showing a dashboard card.
+    """
+    description = "A card of the tests."
+    card = "bar"
+
+    @dataclass
+    class Configuration(models.ProcessorModule):
+        """
+        The configuration model of the module.
+        """
+        dashboard: str = field(
+            metadata=dict(description="The dashboard the card is on.",
+                          required=False),
+            default="Default")
+
+    def _run(self, data: models.Data) -> models.Data:
+        self.show_card(data=data.__dict__)
+        return data
+
+
+class _Mask(_Card):
+    """
+    A processor with a dashboard parameter but no card, as an input mask has.
+    """
+    description = "An input mask of the tests."
+    card = None
+
+
+class TestCardRegistration(AppTestCase):
+    """
+    The Core registers a module declaring a card as a dashboard card when it creates it, and only such a module.
+    """
+
+    def setUp(self):
+        super().setUp()
+        data_layer.registered_modules.update({"processors.test.card_1": _Card, "processors.test.mask_1": _Mask})
+        self.configuration = self.create_configuration()
+
+    @staticmethod
+    def _instance(module_class: type, module_id: str):
+        return module_class(SimpleNamespace(id=module_id, module_name="processors.test.card_1", active=True,
+                                            links=[], dashboard="Default"))
+
+    def test_register_card_adds_a_module_declaring_a_card(self):
+        card = self._instance(_Card, "c1")
+
+        register_card(card)
+
+        self.assertEqual(data_layer.dashboard_modules, [card])
+
+    def test_register_card_skips_a_module_with_a_dashboard_but_no_card(self):
+        register_card(self._instance(_Mask, "u1"))
+
+        self.assertEqual(data_layer.dashboard_modules, [])
+
+    def test_a_module_that_registered_itself_is_listed_once(self):
+        card = self._instance(_Card, "c1")
+        data_layer.dashboard_modules.append(card)
+
+        register_card(card)
+
+        self.assertEqual(data_layer.dashboard_modules, [card])
+
+    def test_adding_a_card_module_registers_it_and_removing_it_unregisters_it(self):
+        self.assertEqual(self.configuration.load_configuration_from_stream(json.dumps([])), {})
+
+        errors = self.configuration.add_modules_to_configuration(json.dumps(
+            [module_config("card", "processors.test.card_1"), module_config("mask", "processors.test.mask_1")]))
+
+        self.assertEqual(errors, {})
+        self.assertEqual(data_layer.dashboard_modules, [instance("card")])
+        self.assertEqual(self.configuration.remove_modules_from_configuration(["card"]), {})
+        self.assertEqual(data_layer.dashboard_modules, [])
+
+    def test_a_card_module_switched_off_is_registered(self):
+        content = [module_config("card", "processors.test.card_1", active=False)]
+
+        self.assertEqual(self.configuration.load_configuration_from_stream(json.dumps(content)), {})
+
+        self.assertEqual([module.configuration.id for module in data_layer.dashboard_modules], ["card"])
+
+    def test_reloading_keeps_one_entry_per_card_with_the_new_instance(self):
+        content = json.dumps([module_config("card", "processors.test.card_1")])
+        self.assertEqual(self.configuration.load_configuration_from_stream(content), {})
+        first = instance("card")
+
+        self.assertEqual(self.configuration.load_configuration_from_stream(content), {})
+
+        self.assertEqual(data_layer.dashboard_modules, [instance("card")])
+        self.assertIsNot(instance("card"), first)
 
 
 if __name__ == '__main__':

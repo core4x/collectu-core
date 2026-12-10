@@ -1,5 +1,6 @@
 """
-The dashboard stream: the layout of every card, sent before and apart from the data of the cards.
+The dashboard stream: the layout of every card. The data of each card comes on a socket of its own
+(see `test_api_dashboard_cards.py`).
 """
 import asyncio
 import dataclasses
@@ -32,18 +33,20 @@ except ImportError:
     api_available = False
 
 
-def visualization(module_id: str, latest_data: dict | None = None, **configuration):
+def visualization(module_id: str, card_content: dict | None = None, card: str | None = None, **configuration):
     """
     A registered dashboard module, as the stream reads it.
 
     :param module_id: The id of the module.
-    :param latest_data: What the module shows, empty until its first data object.
+    :param card_content: What the module shows, empty until its first data object.
+    :param card: The type of card its class declares; None for a module declaring none.
     :param configuration: Parameters of the configuration besides the ones every dashboard module has.
     """
     values = dict(id=module_id, dashboard="Default", width=6, height=4, start_priority=0, active=True,
                   name=module_id, description="")
     values.update(configuration)
-    return types.SimpleNamespace(configuration=types.SimpleNamespace(**values), latest_data=latest_data or {})
+    module_class = type("Visualization", (types.SimpleNamespace,), {"card": card})
+    return module_class(configuration=types.SimpleNamespace(**values), card_content=card_content or {})
 
 
 class Request:
@@ -105,18 +108,31 @@ class TestDashboardLayout(GlobalStateTestCase):
 
         sent = records(Request(rounds=1))
 
-        self.assertEqual(sent, [("layout", {"modules": [{"id": "image", "dashboard": "Line 1",
+        self.assertEqual(sent, [("layout", {"modules": [{"id": "image", "dashboard": "Line 1", "type": None,
                                                          "width": 8, "height": 6, "width_limits": None,
                                                          "height_limits": None, "start_priority": 3, "active": True,
                                                          "name": "Camera", "description": "The camera."}]})])
 
-    def test_the_layout_precedes_the_data(self):
-        data_layer.dashboard_modules = [visualization("text", {"id": "text", "type": "text"})]
+    def test_the_stream_sends_no_data_of_a_card(self):
+        data_layer.dashboard_modules = [visualization("text", {"id": "text", "type": "text", "value": 1})]
 
-        sent = records(Request(rounds=1))
+        sent = records(Request(rounds=3))
 
-        self.assertEqual([event for event, _ in sent], ["layout", "data"])
-        self.assertEqual(sent[1][1], {"id": "text", "type": "text"})
+        self.assertEqual([event for event, _ in sent], ["layout"])
+        self.assertEqual(sent[0][1]["modules"][0]["type"], "text")
+
+    def test_the_type_of_a_card_is_known_before_its_first_data(self):
+        modules = dashboard.dashboard_layout([visualization("camera", card_content=None, card="image")])["modules"]
+
+        self.assertEqual(modules[0]["type"], "image")
+
+    def test_a_module_declaring_no_card_takes_its_type_from_what_it_shows(self):
+        old = visualization("old", card_content=None)
+        self.assertIsNone(dashboard.dashboard_layout([old])["modules"][0]["type"])
+
+        old.card_content = {"type": "text"}
+
+        self.assertEqual(dashboard.dashboard_layout([old])["modules"][0]["type"], "text")
 
     def test_the_layout_is_sent_again_only_when_it_changes(self):
         image = visualization("image")

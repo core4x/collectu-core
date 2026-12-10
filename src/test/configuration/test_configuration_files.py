@@ -328,13 +328,13 @@ class TestLoadConfiguration(AppTestCase):
 
         self.assertIn("source", errors)
         self.assertEqual(data_layer.module_data, running)
-        self.assertTrue(all(entry.instance.active for entry in running.values()))
+        self.assertTrue(all(module.active for module in running.values()))
         self.assertEqual(self.configuration.configuration_dict, PIPELINE)
         self.assertTrue(self.configuration.database_queue.empty(), "An invalid configuration is no autosave.")
 
     def test_loading_replaces_the_running_configuration(self):
         self.configuration.load_configuration_from_stream(json.dumps(PIPELINE))
-        previous = [entry.instance for entry in data_layer.module_data.values()]
+        previous = list(data_layer.module_data.values())
 
         replacement = [module_config("source_2", "inputs.test.source_1.variable", links=["collector_2"]),
                        module_config("collector_2", "outputs.test.collector_1")]

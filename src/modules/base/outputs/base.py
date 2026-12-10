@@ -118,16 +118,10 @@ class AbstractOutputModule(AbstractModule):
                 self._metrics.record_link_wait(time.monotonic() - ctx.link_ts)
             self._metrics.record_received()
 
-            # Store the data in the latest data entry if a measurement is given.
+            # Kept as the last data of the module if a measurement is given.
             if not data.measurement:
                 return
-
-            # During the stopping procedure, it could happen that the entry no longer exists.
-            if self.configuration.id not in data_layer.module_data:
-                self.logger.error("Could not find module with id '{0}' in data layer."
-                                  .format(str(self.configuration.id)))
-            else:
-                data_layer.module_data[self.configuration.id].latest_data = data
+            self.last_data = data
 
             # Validate the field input data.
             self._validate_data(data=data)

@@ -392,8 +392,8 @@ def load_modules():
                         module_path = "modules.{0}.{1}.{2}".format(os.path.basename(package_path),
                                                                    relative_dir.replace(os.sep, '.'), module_name)
                         # Dynamically import the module. Wrapped like the general module loop
-                        # above: one custom module that fails to import used to abort the walk,
-                        # so every module after it in the folder went unregistered as well.
+                        # above, so one custom module that fails to import does not abort the
+                        # walk and leave every module after it in the folder unregistered.
                         logger.debug("Importing custom module: {0}".format(module_path))
                         modname = module_path.split(".", 2)[-1].lower()
                         try:

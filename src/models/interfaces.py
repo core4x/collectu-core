@@ -28,35 +28,6 @@ class Data:
         default_factory=dict)
 
 
-@dataclass
-class ModuleData:
-    """
-    This is the data object used for storing module data.
-    """
-    module_name: str = field(
-        metadata=dict(description="The name of the module.",
-                      required=True))
-    configuration: Any = field(
-        metadata=dict(description="The configuration of the module.",
-                      required=True))
-    instance: Optional[Any] = field(
-        metadata=dict(description="The module instance.",
-                      required=False),
-        default=None)
-    latest_data: Optional[Data] = field(
-        metadata=dict(description="The latest processed data object.",
-                      required=False),
-        default=None)
-    latest_log: Optional[Data] = field(
-        metadata=dict(description="The latest recorded log in form of a data object.",
-                      required=False),
-        default=None)
-    start_error: Optional[str] = field(
-        metadata=dict(description="Why the last start attempt failed, while the module waits to be retried. "
-                                  "None while an attempt is running and once one succeeded.",
-                      required=False),
-        default=None)
-
 
 @dataclass
 class Log:

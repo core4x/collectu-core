@@ -10,6 +10,7 @@ import config
 if TYPE_CHECKING:
     import models
     from configuration import Configuration
+    from modules.base.base import AbstractModule
 
 
 version: str = "unknown"
@@ -29,14 +30,16 @@ registered_modules: dict[str, Any] = {}
 configuration: Optional["Configuration"] = None
 """The configuration class."""
 
-module_data: dict[str, "models.ModuleData"] = {}
-"""Dictionary containing all configured modules and additional information with the module id as key."""
+module_data: dict[str, "AbstractModule"] = {}
+"""The modules of the running configuration, with the module id as key. Each holds its own state: its configuration,
+`last_data`, `latest_log` and `start_error`."""
 
 buffer_instance = None
 """The instantiated buffer output module."""
 
 dashboard_modules: list[Any] = []
-"""List of processor visualization instances. Processors register themselves here."""
+"""The modules showing a card on a dashboard: listed by the Core for a module whose class declares a `card`, and by
+older and custom modules themselves."""
 
 mothership_data: dict[str, "models.MothershipData"] = {}
 """The received mothership data with the app_id as key."""

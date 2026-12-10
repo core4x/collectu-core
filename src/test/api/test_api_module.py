@@ -3,9 +3,12 @@ The routes about modules which reach the hub: what the editor may offer to downl
 """
 import os
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 # Internal imports.
+import data_layer
+import models
 import utils.hub_connection
 from test.helpers import GlobalStateTestCase
 
@@ -121,6 +124,29 @@ class TestCapabilities(ModuleApiTestCase):
     def test_a_value_which_is_not_a_number_does_not_fail_the_answer(self):
         os.environ["AUTO_DOWNLOAD"] = "yes"
         self.assertFalse(self._auto_download())
+
+
+class TestModuleData(ModuleApiTestCase):
+    """
+    What a running module passed on last, as the module data routes answer it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        data_layer.module_data["source"] = SimpleNamespace(
+            configuration=models.ProcessorModule(id="source", module_name="processors.test.module_1"),
+            last_data=models.Data(measurement="pressure", fields={"value": 7}), latest_log=None)
+
+    def test_the_data_of_a_module_is_its_last_data(self):
+        body = self.client.get("/api/v1/module/data/source").json()
+
+        self.assertEqual(body["last_data"]["fields"], {"value": 7})
+        self.assertNotIn("latest_data", body)
+
+    def test_the_data_of_all_modules_is_their_last_data(self):
+        body = self.client.get("/api/v1/module/data").json()
+
+        self.assertEqual([entry["last_data"]["fields"] for entry in body], [{"value": 7}])
 
 
 if __name__ == '__main__':

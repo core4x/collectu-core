@@ -92,9 +92,9 @@ class LoggingTrigger(logging.Handler):
                 log_object.fields["stacktrace"] = str(record.exc_text)
 
             # Store the log message in the according module entry of the data layer if it already exists.
-            module_entry = data_layer.module_data.get(str(record.name.rsplit('.')[-1]), None)
-            if module_entry is not None:
-                module_entry.latest_log = log_object
+            module = data_layer.module_data.get(str(record.name.rsplit('.')[-1]), None)
+            if module is not None:
+                module.latest_log = log_object
 
             # Store the latest logs in the manager list.
             data_layer.latest_logs.append(log_object)

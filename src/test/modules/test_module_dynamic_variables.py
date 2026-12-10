@@ -26,8 +26,8 @@ class TestDynamicVariables(GlobalStateTestCase):
         self.module = _Module(SimpleNamespace(id="module", module_name="processors.test.module_1", active=True))
         source = models.Data(measurement="pressure", fields={"value": 7, "zero": 0, "nodes": "[1, 2]"},
                              tags={"site": "Stuttgart"})
-        data_layer.module_data["source"] = SimpleNamespace(latest_data=source)
-        data_layer.module_data["silent"] = SimpleNamespace(latest_data=None)
+        data_layer.module_data["source"] = SimpleNamespace(last_data=source)
+        data_layer.module_data["silent"] = SimpleNamespace(last_data=None)
 
     def _dyn(self, value, data_type=None):
         return self.module._dyn(value, data_type)
@@ -52,7 +52,7 @@ class TestDynamicVariables(GlobalStateTestCase):
         self.assertIn("Could not find key 'COLLECTU_TEST_UNSET' in environment variables.",
                       self._raises("${env.COLLECTU_TEST_UNSET}"))
 
-    def test_a_field_or_tag_of_the_latest_data_of_another_module(self):
+    def test_a_field_or_tag_of_the_last_data_of_another_module(self):
         self.assertEqual(self._dyn("${source.value}"), 7)
         self.assertEqual(self._dyn("${source.site}"), "Stuttgart")
         self.assertEqual(self._dyn("${source.nodes}"), [1, 2])

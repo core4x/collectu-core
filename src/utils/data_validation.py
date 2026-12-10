@@ -18,10 +18,10 @@ The comparison operators a requirement may use.
 
 Comparisons are applied through these functions rather than by building a Python expression
 and calling eval() on it. The right-hand side of a requirement is authored with the module,
-but the left-hand side is a *data value*, and it used to be interpolated into the expression
-inside quotes - so a value carrying a quote character escaped into the expression and ran as
-code. Data reaches this function straight from an input module (an mqtt payload, an opc ua
-node), which makes that a remote code execution path.
+but the left-hand side is a *data value*: interpolated into an expression inside quotes, a
+value carrying a quote character would escape into the expression and run as code. Data
+reaches this function straight from an input module (an mqtt payload, an opc ua node), which
+would make that a remote code execution path.
 """
 
 

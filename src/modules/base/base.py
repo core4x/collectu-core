@@ -45,12 +45,12 @@ def describe_module(module_id: str) -> str:
     :param module_id: The id of the module.
     :returns: The description of the module.
     """
-    module_entry = data_layer.module_data.get(module_id)
-    module_name = getattr(module_entry, "module_name", None)
+    configuration = getattr(data_layer.module_data.get(module_id), "configuration", None)
+    module_name = getattr(configuration, "module_name", None)
     if not module_name:
         return f"'{module_id}'"
     details = [str(module_name)]
-    name = getattr(getattr(module_entry, "configuration", None), "name", None)
+    name = getattr(configuration, "name", None)
     if name:
         details.append(f"'{name}'")
     return f"'{module_id}' ({', '.join(details)})"
@@ -330,9 +330,9 @@ class ModuleWorker:
 
             try:
                 linked = data_layer.module_data.get(self.module_id)
-                if linked and linked.instance.active:
+                if linked and linked.active:
                     self.processing_since = time.monotonic()  # Mark start.
-                    linked.instance.run(data)
+                    linked.run(data)
             except Exception as e:
                 self.logger.error(f"Could not execute linked module {describe_module(self.module_id)}: {e}",
                                   exc_info=config.EXC_INFO)
@@ -364,9 +364,9 @@ class ModuleWorker:
                 break
             try:
                 linked = data_layer.module_data.get(self.module_id)
-                if linked and linked.instance.active:
+                if linked and linked.active:
                     self.processing_since = time.monotonic()  # Mark start.
-                    linked.instance.run(data)
+                    linked.run(data)
             except Exception as e:
                 self.logger.error(f"Could not execute linked module {describe_module(self.module_id)}: {e}",
                                   exc_info=config.EXC_INFO)
@@ -665,11 +665,42 @@ class ModuleEventLoop:
                                 .format(self.name, str(e)), exc_info=config.EXC_INFO)
 
 
+CARD_LISTENERS: list[Callable[["AbstractModule"], None]] = []
+"""
+Called with the module after every change of what its dashboard card shows (`card_content`), on the thread that made
+the change.
+
+How the dashboard learns that a card changed, rather than reading every card over and over. A listener has to return
+at once - it runs inside the module's own processing - and one that raises is logged and skipped.
+"""
+
+CARD_FIELDS: tuple[str, ...] = ("dashboard", "name", "description", "width", "height", "show_event", "start_priority")
+"""The parameters of a module's configuration that `show_card` puts on its card, each one the configuration has."""
+
+
 class AbstractModule(ABC):
     """
     All modules have to be derived from this one.
 
     :param configuration: The configuration object of the module.
+    """
+    card: str | None = None
+    """
+    The type of dashboard card the module shows (`"bar"`, `"image"`, ...), or None for a module without one. A module
+    declaring it is registered as a dashboard card by the Core, and shows something with `show_card`.
+    """
+    _card_content: Any = None
+    card_version: int = 0
+    """How often `card_content` changed. A new value means a new picture for the dashboard card of the module."""
+    _warned_no_card: bool = False
+    last_data: Optional[models.Data] = None
+    """The last data object the module passed on: what `${<id>.<key>}` of another module reads."""
+    latest_log: Optional[models.Data] = None
+    """The latest log record of the module, as a data object."""
+    start_error: Optional[str] = None
+    """
+    Why the last start attempt of the module failed, while it waits to be retried. None while an attempt runs and once
+    one succeeded.
     """
     version: int = __version__
     """The version of the module."""
@@ -728,6 +759,69 @@ class AbstractModule(ABC):
         for module_id in getattr(self.configuration, "links", []):
             # Registers the link. Its workers, if any, are created by _call_links with the first data object.
             self._workers[module_id] = []
+
+    @property
+    def card_content(self) -> Any:
+        """
+        What the dashboard card of the module shows, if it has one: None while it shows nothing.
+
+        Set as a whole, by `show_card` and `clear_card`. Each change counts in `card_version` and is announced to
+        `CARD_LISTENERS`, which shows it on the dashboard at once; a change in place shows only with the dashboard's
+        next check of the card, up to a second later (see `dashboard_cards.py` of the interface).
+        """
+        return self._card_content
+
+    @card_content.setter
+    def card_content(self, value: Any):
+        self._card_content = value
+        self.card_version += 1
+        for listener in list(CARD_LISTENERS):
+            try:
+                listener(self)
+            except Exception as e:
+                self.logger.warning("A listener of the card of module '{0}' failed: {1}"
+                                    .format(self.configuration.id, str(e)), exc_info=config.EXC_INFO)
+
+    @property
+    def latest_data(self) -> Any:
+        """
+        The same as `card_content`, under the name older module versions and custom modules assign: they show their
+        card by assigning a whole dictionary here, and register themselves in `data_layer.dashboard_modules`.
+        """
+        return self.card_content
+
+    @latest_data.setter
+    def latest_data(self, value: Any):
+        self.card_content = value
+
+    def show_card(self, **fields):
+        """
+        Show something on the dashboard card of the module.
+
+        The card gets the id of the module, the type it declares in `card`, and each of `CARD_FIELDS` its configuration
+        has, then the fields given here. A field given here wins over one of the configuration, except `id` and `type`,
+        which the dashboard goes by.
+
+        :param fields: What the card of this type shows.
+        """
+        if self.card is None and not self._warned_no_card:
+            self._warned_no_card = True
+            self.logger.warning("Module '{0}' declares no card, so its card is not shown."
+                                .format(self.configuration.id))
+        content = {"id": self.configuration.id, "type": self.card}
+        for name in CARD_FIELDS:
+            if hasattr(self.configuration, name):
+                content[name] = getattr(self.configuration, name)
+        content.update({key: value for key, value in fields.items() if key not in ("id", "type")})
+        self.card_content = content
+
+    def clear_card(self):
+        """
+        Take back what the dashboard card of the module shows, e.g. when the module starts anew: `card_content` is None
+        until the next `show_card`. The dashboard does not blank a card for it: a card shown already keeps its last
+        picture until then.
+        """
+        self.card_content = None
 
     @classmethod
     def import_third_party_requirements(cls) -> bool:
@@ -880,8 +974,15 @@ class AbstractModule(ABC):
         Supports both synchronous and asynchronous stop() implementations.
         If the child defines async def stop(), the wrapper awaits it on the event loop of the
         module via _invoke, the same one its start and _run run on.
+
+        A `latest_data` declared in the class body of an older or custom module would hide the property, so what the
+        module assigns would never reach `card_content`. Its value becomes the class's `_card_content` instead.
         """
         super().__init_subclass__(**kwargs)
+        declared = cls.__dict__.get("latest_data")
+        if "latest_data" in cls.__dict__ and not isinstance(declared, property):
+            delattr(cls, "latest_data")
+            cls._card_content = declared
         if "stop" in cls.__dict__:
             original_stop = cls.__dict__["stop"]
 
@@ -988,15 +1089,15 @@ class AbstractModule(ABC):
         # self.active, or one stuck in a call that does not return - can not be killed, since
         # Python has no way of terminating a thread. What it must not do is keep feeding data
         # into a configuration it no longer belongs to.
-        module_entry = data_layer.module_data.get(self.configuration.id)
-        if module_entry is None:
+        registered = data_layer.module_data.get(self.configuration.id)
+        if registered is None:
             # The module was removed, or the whole configuration was stopped.
             self.logger.error(f"Could not find module '{self.configuration.id}' in data layer.")
             return
-        if module_entry.instance is not self:
+        if registered is not self:
             # The module id is registered again, but with a newer instance than this one.
             return
-        module_entry.latest_data = data
+        self.last_data = data
 
         # Retrieve existing context (set by a previous _call_links hop) or establish this as the flow origin.
         now = time.monotonic()
@@ -1084,9 +1185,9 @@ class AbstractModule(ABC):
                 # Spawn mode: each call gets its own thread.
                 try:
                     linked = data_layer.module_data[module_id]
-                    if linked.instance.active:
+                    if linked.active:
                         threading.Thread(
-                            target=linked.instance.run,
+                            target=linked.run,
                             args=(data_copy,),
                             name=f"Link_{self.configuration.id}_to_{module_id}",
                             daemon=True).start()
@@ -1216,10 +1317,10 @@ class AbstractModule(ABC):
                                                            "Could not find key '{1}' in environment variables."
                                                            .format(input_string, key))
                     else:
-                        module_entry = data_layer.module_data.get(module_id, None)
-                        if module_entry is not None:
-                            if module_entry.latest_data is not None:
-                                data = module_entry.latest_data
+                        referenced = data_layer.module_data.get(module_id, None)
+                        if referenced is not None:
+                            if referenced.last_data is not None:
+                                data = referenced.last_data
                                 # Check if the key is in the fields dict.
                                 value = data.fields.get(key, None)
                                 if value is None:

@@ -236,7 +236,7 @@ def load_and_process_settings_file() -> bool:
 
         # Safe GIT_ACCESS_TOKEN (base64-encoded) as file.
         # Guarded on its own, so a malformed token cannot abort the rest of the initialization
-        # below - the api access token in particular used to be skipped along with it.
+        # below - the api access token in particular.
         git_access_token = os.environ.get("GIT_ACCESS_TOKEN", False)
         if git_access_token:
             try:

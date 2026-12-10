@@ -300,9 +300,9 @@ def module_config(module_id: str, module_name: str, **parameters) -> dict[str, A
 def instance(module_id: str):
     """
     :param module_id: The id of a running module.
-    :returns: Its instance.
+    :returns: The module.
     """
-    return data_layer.module_data[module_id].instance
+    return data_layer.module_data[module_id]
 
 
 def close_store(store):

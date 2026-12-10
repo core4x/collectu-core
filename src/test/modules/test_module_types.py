@@ -344,8 +344,7 @@ class TestOutputModule(GlobalStateTestCase):
 
     def _output(self, ready: bool = True, cls: type[_Output] = _Output, buffered: bool = True) -> _Output:
         output = cls(models.OutputModule(id="output", module_name="outputs.test.collector_1", buffered=buffered))
-        data_layer.module_data["output"] = SimpleNamespace(instance=output, latest_data=None,
-                                                           configuration=output.configuration)
+        data_layer.module_data["output"] = output
         self.addCleanup(output._release_event_loop)
         self.addCleanup(_deactivate, output)
         if ready:
@@ -370,17 +369,17 @@ class TestOutputModule(GlobalStateTestCase):
         self.assertTrue(output.inbox.wait_for(1))
         self.assertTrue(wait_for(lambda: _totals("output")["processed"] == 1))
 
-    def test_the_latest_data_is_kept_in_the_data_layer(self):
+    def test_the_last_data_is_kept_by_the_module(self):
         output, data = self._output(), _data(1)
         output.run(data)
-        self.assertIs(data_layer.module_data["output"].latest_data, data)
+        self.assertIs(output.last_data, data)
 
     def test_data_arriving_while_the_module_is_being_removed_is_still_stored(self):
-        output = self._output()
+        output, data = self._output(), _data(1)
         del data_layer.module_data["output"]
-        with self.assertLogs(output.logger, level="ERROR"):
-            output.run(_data(1))
+        output.run(data)
         self.assertTrue(output.inbox.wait_for(1))
+        self.assertIs(output.last_data, data)
 
     def test_an_async_run_is_awaited(self):
         class AsyncOutput(_Output):
@@ -576,7 +575,7 @@ class TestInputAndVariableModules(GlobalStateTestCase):
     def _modules(self):
         for cls, module_id in ((AbstractInputModule, "input"), (AbstractVariableModule, "variable")):
             module = cls(SimpleNamespace(id=module_id, module_name="inputs.test.client_1", active=True, links=[]))
-            data_layer.module_data[module_id] = SimpleNamespace(instance=module, latest_data=None)
+            data_layer.module_data[module_id] = module
             yield module
 
     def test_what_is_forwarded_is_counted(self):
@@ -692,13 +691,12 @@ class TestStop(GlobalStateTestCase):
     def setUp(self):
         super().setUp()
         self.target = Inbox()
-        data_layer.module_data["target"] = SimpleNamespace(instance=SimpleNamespace(active=True,
-                                                                                    run=self.target.append))
+        data_layer.module_data["target"] = SimpleNamespace(active=True, run=self.target.append)
 
     def _start_forwarding(self, cls) -> AbstractModule:
         module = cls(SimpleNamespace(id="source", module_name="inputs.test.source_1.variable", active=True,
                                      links=["target"]))
-        data_layer.module_data["source"] = SimpleNamespace(instance=module, latest_data=None)
+        data_layer.module_data["source"] = module
         module._call_links(_data(1))
         self.assertTrue(self.target.wait_for(1))
         return module

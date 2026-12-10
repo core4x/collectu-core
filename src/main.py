@@ -96,9 +96,7 @@ if __name__ == "__main__":
         elif bool(int(os.environ.get('MCP', '0'))):
             logger.error("In order to use the mcp, enable the api.")
 
-        # The frontend is served by the api itself, on the same port. It used to be a
-        # second web server in a second process, whose whole job was to return HTML
-        # that then called the api on another port.
+        # The frontend is served by the api itself, on the same port.
 
         # Initialize the configuration.
         configuration.Configuration()

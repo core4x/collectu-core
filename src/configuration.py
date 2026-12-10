@@ -163,25 +163,39 @@ def declares_dashboard(configuration) -> bool:
         return False
 
 
+def register_card(instance) -> None:
+    """
+    Register a module as a dashboard card if its class declares one (`card`): the dashboard shows a card for each
+    module in `data_layer.dashboard_modules`, holding its place from the start.
+
+    A module is listed once. An older module version, or a custom module, registers itself in its `__init__`.
+
+    :param instance: The module, as just created.
+    """
+    if getattr(type(instance), "card", None) and instance not in data_layer.dashboard_modules:
+        data_layer.dashboard_modules.append(instance)
+
+
 def dashboard_card_ids() -> set[str]:
     """
     The running modules which show a card on a dashboard.
 
     A module showing a card declares the dashboard it is on: `dashboard` is the one parameter every one of them has - a
     chart, a button, a switch and an input mask alike. That is what decides it, not the name of the module, so a
-    custom module showing a card is placed as the others are. A module which registers itself in
-    `data_layer.dashboard_modules` counts as well, if it declares no dashboard.
+    custom module showing a card is placed as the others are. A module listed in `data_layer.dashboard_modules`
+    counts as well, if it declares no dashboard: one whose class declares a `card`, or an older or custom module
+    registering itself.
 
-    **An input mask does not register itself, and must not.** That list is what the dashboard stream sends, and every
-    Core names each module in it as a card waiting for its first data. An input
-    mask never sends any - it is read by `GET /user_input` - so a user input module registering itself would leave a
-    card waiting forever beside its mask, on every Core it runs on.
+    **An input mask declares no card and does not register itself, and must not.** That list is what the dashboard
+    stream sends, and every Core names each module in it as a card waiting for its first data. An input mask never
+    sends any - it is read by `GET /user_input` - so a user input module in that list would leave a card waiting
+    forever beside its mask, on every Core it runs on.
 
     :returns: Their ids.
     """
     ids = {instance.configuration.id for instance in data_layer.dashboard_modules.copy()}
-    ids.update(module_id for module_id, module_data in data_layer.module_data.copy().items()
-               if declares_dashboard(module_data.configuration))
+    ids.update(module_id for module_id, module in data_layer.module_data.copy().items()
+               if declares_dashboard(module.configuration))
     return ids
 
 
@@ -297,10 +311,9 @@ class Configuration:
         """
         states = []
         for module_config in self._configuration:
-            module_entry = data_layer.module_data.get(module_config.id)
-            instance = getattr(module_entry, "instance", None)
-            start_error = getattr(module_entry, "start_error", None)
-            if instance is None or not getattr(instance, "active", False):
+            module = data_layer.module_data.get(module_config.id)
+            start_error = getattr(module, "start_error", None)
+            if module is None or not getattr(module, "active", False):
                 state = "stopped"
             elif start_error is not None:
                 state = "retrying"
@@ -711,7 +724,7 @@ class Configuration:
                 module_config["id"] = module_id
 
             if module_id in data_layer.module_data:
-                module_data = data_layer.module_data[module_id]
+                module = data_layer.module_data[module_id]
 
                 if module_config is not None:
                     # Validate the new module config in the context of the full configuration,
@@ -733,7 +746,7 @@ class Configuration:
                     self._replace_modules(configuration, configuration_dict, {module_id})
                 else:
                     # Stop the running instance and wait for it to finish.
-                    t = threading.Thread(target=self._stop_module, args=(module_data,), daemon=True,
+                    t = threading.Thread(target=self._stop_module, args=(module,), daemon=True,
                                          name="Stop_{0}".format(module_id))
                     t.start()
                     # Bounded, so a module whose stop routine never returns can not block this call,
@@ -741,7 +754,7 @@ class Configuration:
                     t.join(timeout=config.STOP_TIMEOUT)
                     if t.is_alive():
                         logger.error("The stop routine of module '{0}' with the id '{1}' did not return within {2} s."
-                                     .format(module_data.module_name, module_id, config.STOP_TIMEOUT))
+                                     .format(module.configuration.module_name, module_id, config.STOP_TIMEOUT))
                         self._report_leaked_threads(module_ids=[module_id], timeout=config.STOP_TIMEOUT)
 
                     # Update the stored configuration.
@@ -759,12 +772,12 @@ class Configuration:
                         logger.error("Could not restart module '{0}' with the id '{1}': its previous start routine "
                                      "is still running ({2}). Restarting now would run the module twice. "
                                      "Please try again once it has ended."
-                                     .format(module_data.module_name, module_id, ", ".join(running)))
+                                     .format(module.configuration.module_name, module_id, ", ".join(running)))
                         self._report_leaked_threads(module_ids=[module_id], timeout=config.STOP_TIMEOUT)
                         return {module_id: ["The previous start routine of the module is still running. "
                                             "Please try again."]}
-                    module_data.instance.active = True
-                    t = threading.Thread(target=self._start_module, args=(module_data,), daemon=True,
+                    module.active = True
+                    t = threading.Thread(target=self._start_module, args=(module,), daemon=True,
                                          name="Start_{0}".format(module_id))
                     t.start()
 
@@ -780,7 +793,7 @@ class Configuration:
                     return errors
 
             logger.info("Successfully started module '{0}' with the id '{1}'."
-                        .format(data_layer.module_data[module_id].module_name,
+                        .format(data_layer.module_data[module_id].configuration.module_name,
                                 data_layer.module_data[module_id].configuration.id))
             return {}
 
@@ -803,23 +816,23 @@ class Configuration:
                 logger.warning("Could not stop module '{0}': module does not exist.".format(module_id))
                 return {}
 
-            module_data = data_layer.module_data[module_id]
+            module = data_layer.module_data[module_id]
             logger.debug("Trying to stop module '{0}' with the id '{1}'."
-                         .format(module_data.module_name, module_data.configuration.id))
+                         .format(module.configuration.module_name, module.configuration.id))
             t = threading.Thread(target=self._stop_module,
-                                 args=(module_data,),
+                                 args=(module,),
                                  daemon=True,
                                  name="Stop_{0}".format(module_id))
             t.start()
             t.join(timeout=config.STOP_TIMEOUT)
             if t.is_alive():
                 logger.error("Could not stop module '{0}' with id '{1}'."
-                             .format(module_data.module_name, str(module_data.configuration.id)))
+                             .format(module.configuration.module_name, str(module.configuration.id)))
                 self._report_leaked_threads(module_ids=[module_id], timeout=config.STOP_TIMEOUT)
                 return {module_id: ["Could not stop module within time."]}
             else:
                 logger.info("Successfully stopped module '{0}' with the id '{1}'."
-                            .format(module_data.module_name, str(module_data.configuration.id)))
+                            .format(module.configuration.module_name, str(module.configuration.id)))
                 # The stop routine returned, but the start loop of the module may still be running.
                 self._report_leaked_threads(module_ids=[module_id], timeout=config.STOP_TIMEOUT)
             return {}
@@ -829,7 +842,7 @@ class Configuration:
             return {module_id: ["Unexpected error while trying to stop module: {0}".format(str(e))]}
 
     @staticmethod
-    def _stop_module(module_data):
+    def _stop_module(module):
         """
         Calls the stop method of a given module instance, supporting both synchronous
         and asynchronous stop implementations.
@@ -838,25 +851,25 @@ class Configuration:
         cleanly regardless of how stop is implemented. Should be called in a separate
         thread, as it blocks until stop completes.
 
-        :param module_data: The module data containing the instance to stop.
+        :param module: The module to stop.
         """
         try:
             logger.debug("Trying to stop module '{0}' with the id '{1}'."
-                         .format(module_data.module_name, module_data.configuration.id))
-            module_data.instance.active = False
+                         .format(module.configuration.module_name, module.configuration.id))
+            module.active = False
             # The module is no longer ready to process data - its stop routine releases
             # exactly the resources the readiness flag stands for.
-            module_data.instance.started.clear()
+            module.started.clear()
             # Always synchronous, see AbstractModule.__init_subclass__ - an async stop method
             # is awaited on the event loop of the module, which its start and _run use as well.
-            module_data.instance.stop()
+            module.stop()
         except Exception as e:
             logger.error("Could not stop module '{0}' with the id '{1}': {2}"
-                         .format(module_data.module_name, module_data.configuration.id,
+                         .format(module.configuration.module_name, module.configuration.id,
                                  str(e)), exc_info=config.EXC_INFO)
 
     @staticmethod
-    def _spawn_stop_threads(modules: dict[str, "models.ModuleData"]) -> list[tuple[str, threading.Thread]]:
+    def _spawn_stop_threads(modules: dict[str, Any]) -> list[tuple[str, threading.Thread]]:
         """
         Start one daemon thread per given module, each calling the stop routine of the module.
 
@@ -868,10 +881,10 @@ class Configuration:
         """
         sorted_modules = dict(sorted(modules.items(), key=lambda item: item[1].configuration.start_priority))
         threads = [(module_id, threading.Thread(target=Configuration._stop_module,
-                                                args=(module_data,),
+                                                args=(module,),
                                                 daemon=True,
                                                 name="Stop_{0}".format(module_id)))
-                   for module_id, module_data in sorted_modules.items()]
+                   for module_id, module in sorted_modules.items()]
         for _, t in threads:
             t.start()
         return threads
@@ -955,7 +968,8 @@ class Configuration:
             # Stop all variable modules by setting self.active to false and calling the stop method.
             var_threads = self._spawn_stop_threads(
                 {k: v for k, v in data_layer.module_data.items() if
-                 v.module_name.endswith(".variable") and v.module_name.startswith("inputs.")})
+                 v.configuration.module_name.endswith(".variable")
+                 and v.configuration.module_name.startswith("inputs.")})
 
             # Now, no new data should be generated.
             # Wait a little, until all pipelines have executed.
@@ -966,23 +980,23 @@ class Configuration:
             # Stop all tag modules.
             tag_threads = self._spawn_stop_threads(
                 {k: v for k, v in data_layer.module_data.items() if
-                 v.module_name.endswith(".tag") and v.module_name.startswith("inputs.")})
+                 v.configuration.module_name.endswith(".tag") and v.configuration.module_name.startswith("inputs.")})
 
             # Stop all input modules.
             in_threads = self._spawn_stop_threads(
                 {k: v for k, v in data_layer.module_data.items() if
-                 v.module_name.startswith("inputs.") and not v.module_name.endswith(
-                     ".variable") and not v.module_name.endswith(".tag")})
+                 v.configuration.module_name.startswith("inputs.") and not v.configuration.module_name.endswith(
+                     ".variable") and not v.configuration.module_name.endswith(".tag")})
 
             # Stop all processor modules.
             pro_threads = self._spawn_stop_threads(
                 {k: v for k, v in data_layer.module_data.items() if
-                 v.module_name.startswith("processors.")})
+                 v.configuration.module_name.startswith("processors.")})
 
             # Stop all output modules.
             out_threads = self._spawn_stop_threads(
                 {k: v for k, v in data_layer.module_data.items() if
-                 v.module_name.startswith("outputs.")})
+                 v.configuration.module_name.startswith("outputs.")})
 
             stop_threads = var_threads + tag_threads + in_threads + pro_threads + out_threads
 
@@ -1072,7 +1086,7 @@ class Configuration:
         module_ids = set(module_ids)
         module_ids |= {module.id for module in configuration if getattr(module, "input_module", None) in module_ids}
 
-        modules = {module_id: module_data for module_id, module_data in data_layer.module_data.items()
+        modules = {module_id: module for module_id, module in data_layer.module_data.items()
                    if module_id in module_ids}
         stop_threads = self._spawn_stop_threads(modules)
         deadline = time.monotonic() + config.STOP_TIMEOUT
@@ -1096,15 +1110,15 @@ class Configuration:
     @staticmethod
     def _forget_module(module_id: str):
         """
-        Take a module out of the data layer: its entry, the buffer instance if it is the buffer, and its card on the
+        Take a module out of the data layer: the module, the buffer instance if it is the buffer, and its card on the
         dashboard. The module has to be stopped by the caller.
 
         :param module_id: The id of the module.
         """
-        module_data = data_layer.module_data.pop(module_id, None)
-        if module_data is None:
+        module = data_layer.module_data.pop(module_id, None)
+        if module is None:
             return
-        if getattr(module_data.configuration, "is_buffer", False):
+        if getattr(module.configuration, "is_buffer", False):
             data_layer.buffer_instance = None
         for dashboard_module in [dashboard_module for dashboard_module in data_layer.dashboard_modules
                                  if dashboard_module.configuration.id == module_id]:
@@ -1283,7 +1297,7 @@ class Configuration:
         return False
 
     @staticmethod
-    def _start_module(module_data: models.ModuleData):
+    def _start_module(module):
         """
         Calls the start method of a given module instance, supporting both synchronous
         and asynchronous start implementations.
@@ -1299,54 +1313,54 @@ class Configuration:
         Tag and variable modules are not started before the input module they belong to
         reported that it is ready, since they normally use one of its resources.
 
-        :param module_data: The module data containing the instance to start.
+        :param module: The module to start.
         """
         retries: int = 0
         # An instance can be restarted in place, so a readiness reported by a previous run
         # has to be dropped before the start method is called again.
-        module_data.instance.started.clear()
+        module.started.clear()
         # Wait for the input module this module depends on (if any) to be ready.
-        module_data.instance._await_input_module()
-        while getattr(module_data.instance, "active", False):
+        module._await_input_module()
+        while getattr(module, "active", False):
             # The error of the previous attempt holds until the next one. A start method which blocks for
             # the lifetime of the module never returns, so this is the only place it can be cleared.
-            module_data.start_error = None
+            module.start_error = None
             try:
                 # An async start is awaited on the event loop of the module, which its stop and _run use as well.
-                module_data.instance._invoke(module_data.instance.start)
+                module._invoke(module.start)
             except Exception as e:
                 # A start method which blocks for the lifetime of the module reports its
                 # readiness itself. If it raises later on (e.g. the connection was lost),
                 # that readiness no longer holds while the module is being retried.
-                module_data.instance.started.clear()
-                if not getattr(module_data.instance, "active", False):
+                module.started.clear()
+                if not getattr(module, "active", False):
                     # The module was stopped while its start method was running, and the start method raised
                     # because of that - its connection was closed by the stop method, or it was cancelled when
                     # the event loop of the module was closed. Neither is a failure, and nothing is retried.
                     logger.debug("The start method of module '{0}' with the id '{1}' ended with an error after the "
                                  "module was stopped: {2}"
-                                 .format(module_data.module_name, module_data.configuration.id, repr(e)))
+                                 .format(module.configuration.module_name, module.configuration.id, repr(e)))
                     break
                 # Kept for the api, which reports it when a configuration is started.
-                module_data.start_error = str(e)
+                module.start_error = str(e)
                 logger.error("Could not start module '{0}' with the id '{1}'. Retrying in {2} seconds: {3}"
-                             .format(module_data.module_name, module_data.configuration.id,
+                             .format(module.configuration.module_name, module.configuration.id,
                                      config.RETRY_INTERVAL, str(e)), exc_info=config.EXC_INFO)
                 time.sleep(config.RETRY_INTERVAL)
                 retries += 1
                 logger.error("Retrying to start module '{0}' with the id '{1}' in the {2} attempt."
-                             .format(module_data.module_name, module_data.configuration.id, str(retries)))
+                             .format(module.configuration.module_name, module.configuration.id, str(retries)))
             else:
                 # The start method returned without raising, so the module is ready to process
                 # data. Modules whose start method blocks for the lifetime of the module never
                 # get here and report their readiness themselves.
-                module_data.instance.started.set()
+                module.started.set()
                 if retries > 0:
                     logger.info("Successfully started module '{0}' with the id '{1}' after {2} retries."
-                                .format(module_data.module_name, module_data.configuration.id, retries))
+                                .format(module.configuration.module_name, module.configuration.id, retries))
                 else:
                     logger.debug("Successfully started module '{0}' with the id '{1}'."
-                                 .format(module_data.module_name, module_data.configuration.id))
+                                 .format(module.configuration.module_name, module.configuration.id))
                 # The module seems to handle exceptions during the execution by itself,
                 # so we never try to restart it.
                 break
@@ -1369,9 +1383,7 @@ class Configuration:
                 cls._check_if_deprecated(module)
 
                 # Get the according input module if required.
-                input_module_instance = getattr(
-                    data_layer.module_data.get(getattr(module_config, "input_module", ""), None),
-                    "instance", None)
+                input_module_instance = data_layer.module_data.get(getattr(module_config, "input_module", ""), None)
 
                 if input_module_instance:
                     module_instance = module(configuration=module_config, input_module_instance=input_module_instance)
@@ -1380,15 +1392,12 @@ class Configuration:
                 # Check if buffer module.
                 if getattr(module_config, "is_buffer", False):
                     data_layer.buffer_instance = module_instance
+                register_card(module_instance)
 
-                # Create an entry in the data layer.
-                data_layer.module_data[module_config.id] = models.ModuleData(
-                    instance=module_instance,
-                    configuration=module_config,
-                    module_name=module_config.module_name)
+                data_layer.module_data[module_config.id] = module_instance
 
                 threading.Thread(target=cls._start_module,
-                                     args=(data_layer.module_data[module_config.id],),
+                                     args=(module_instance,),
                                      daemon=True,
                                      name="Start_{0}".format(module_config.id)).start()
             except ImportError:

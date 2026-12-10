@@ -433,10 +433,10 @@ def process_tasks(task: dict[str, str | list]):
     :param task: The task to process.
     """
     command = task.get("command", None)
-    # Caution: this guard used to read `if command not in [...] if ALLOWED_COMMANDS else []`,
-    # which is a conditional expression, not a filtered comprehension. With ALLOWED_COMMANDS
-    # unset it evaluated to `[]` - falsy - so the guard fell through and every remote command
-    # was executed on an app that had granted none.
+    # Caution: an app that grants no command runs none. A guard written inline as
+    # `if command not in [...] if ALLOWED_COMMANDS else []` is a conditional expression, not a
+    # filtered comprehension: with ALLOWED_COMMANDS unset it evaluates to `[]` - falsy - so the
+    # guard falls through and every remote command runs.
     if command not in _allowed_commands():
         logger.error("Received not permitted task with command: '{0}'. "
                      "Add it to 'allowed_commands' in your {1} to permit it."
