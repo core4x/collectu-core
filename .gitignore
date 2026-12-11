@@ -26,9 +26,10 @@ collectu.pid
 # Docker volumes.
 volumes/
 
-# Modules
-!src/modules/base
+# Modules: the installed ones come from the modules repository, only the base classes live here.
+# In this order: git applies the last rule that matches, so the exception has to come second.
 src/modules/*
+!src/modules/base
 
 # Byte-compiled / optimized / DLL files.
 __pycache__/
