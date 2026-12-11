@@ -12,7 +12,7 @@
 #   release@collectu.de namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
 #
 # Keep a second, offline recovery key here as well - without one, a lost release key means updating
-# every Core by hand. Rotating the key, and what to do when it is lost or leaked: "Release key
-# handling" in SECURITY.md.
+# every Core by hand. Rotating the key, and what to do when it is lost or leaked: README.md in
+# this folder.
 release@collectu.de namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDK7FQ/onXpU/74Ga468WGZBfaKkrAN4h9ppdD0x2PKV collectu-core release recovery
 release@collectu.de namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINDhqLKhlwHQbHOtJ6vG7sNvROBho17KDMMJM8OmJOV4 collectu-core release signing

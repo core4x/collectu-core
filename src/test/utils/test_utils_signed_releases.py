@@ -144,7 +144,7 @@ class TestRepositorySigners(unittest.TestCase):
         with open(path, encoding="utf-8") as file:
             keys = utils.signed_releases.trusted_keys(file.read())
         self.assertTrue(keys, f"{config.RELEASE_SIGNERS_FILE} names no ed25519 release key. "
-                              "See 'Integrity of Updates' in SECURITY.md.")
+                              "See security/README.md.")
 
 
 if __name__ == '__main__':

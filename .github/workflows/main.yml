@@ -105,7 +105,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${RELEASE_SIGNING_KEY}" ]; then
-            echo "::error::The secret RELEASE_SIGNING_KEY of the environment 'release' is not set. See 'Integrity of Updates' in SECURITY.md."
+            echo "::error::The secret RELEASE_SIGNING_KEY of the environment 'release' is not set. See security/README.md."
             exit 1
           fi
           key_file="$(mktemp)"
