@@ -109,9 +109,9 @@ class MemoryStore(Store):
     """
     Backed by a list that lives as long as the process.
 
-    Locked, because the callers are a queue worker thread, the mothership worker
-    thread and — since the api's path operations became `def` — several request
-    threads at once. tinydb does its own locking; this has to do its own too.
+    Locked, because the callers are the threads of modules, the mothership worker
+    thread and several request threads at once (the api's path operations are
+    `def`). tinydb does its own locking; this has to do its own too.
     """
 
     persistent = False

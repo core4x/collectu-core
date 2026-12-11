@@ -139,6 +139,27 @@ class NestedConfiguration:
     name: str = dataclasses.field(metadata=dict(description="A plain parameter."), default="x")
 
 
+class TestRegisterModule(unittest.TestCase):
+    """
+    A module whose requirements can not be read is reported when it is registered.
+    """
+
+    def test_a_requirement_which_can_not_be_read_is_logged_and_the_module_registered(self):
+        broken = type("ProcessorModule", (), {"field_requirements": ["(key a with tuple)"], "tag_requirements": []})
+        file = types.SimpleNamespace(ProcessorModule=broken)
+        saved = dict(data_layer.registered_modules)
+        try:
+            with self.assertLogs(utils.plugin_interface.logger, level="ERROR") as logs:
+                self.assertTrue(utils.plugin_interface.register_module("processors.test.broken_1", file))
+        finally:
+            registered = data_layer.registered_modules.get("processors.test.broken_1")
+            data_layer.registered_modules.clear()
+            data_layer.registered_modules.update(saved)
+        self.assertIs(registered, broken)
+        self.assertIn("field requirements of module 'processors.test.broken_1'", logs.output[0])
+        self.assertIn("tuple", logs.output[0])
+
+
 class TestDescribeParameters(unittest.TestCase):
     """
     The parameter list of a configuration, nested dataclasses included.
@@ -289,7 +310,7 @@ class TestInstallPluginRequirement(unittest.TestCase):
 
     def test_what_uv_installed_is_logged(self):
         """
-        uv reports on stderr and leaves stdout, where the log used to read from, empty.
+        uv reports on stderr and leaves stdout empty, so the log is read from stderr.
         """
         with self.assertLogs(utils.plugin_interface.logger, level="INFO") as logs:
             return_code, commands = self.install(
@@ -515,7 +536,7 @@ class TestModuleDescriptions(helpers.GlobalStateTestCase):
     def test_a_module_whose_requirements_fail_to_load_otherwise_is_not_installed(self):
         """
         pyads, for one, raises an OSError on import where the TwinCAT ADS library it wraps is missing. Such a module
-        used to take the whole listing down, which is why it comes first here.
+        must not take the whole listing down, which is why it comes first here.
         """
         class Broken(helpers.Collector):
             third_party_requirements = ["pyads"]

@@ -31,6 +31,7 @@ def exit_handler():
 # This is the entrypoint of the application.
 if __name__ == "__main__":
     exit_code: int = 0
+    pipeline = None
     try:
         # Set /src as working directory.
         os.chdir(sys.path[0])
@@ -60,7 +61,8 @@ if __name__ == "__main__":
         # Check if all requirements of third party packages are met.
         utils.initialization.check_installed_app_packages()
 
-        import configuration
+        import configuration_library
+        from pipeline import Pipeline
         import utils.arg_parser
         import utils.hierarchy
         import utils.mothership_interface
@@ -82,6 +84,9 @@ if __name__ == "__main__":
                 logger.warning(
                     "Could not initially download modules from hub since no HUB_API_ACCESS_TOKEN was provided.")
 
+        library = configuration_library.ConfigurationLibrary()
+        library.start()
+        pipeline = Pipeline(library)
         if bool(int(os.environ.get('API', '1'))):
             # Once we set up the logger and initialized everything, we can import the other things.
             # This guarantees, that we already have set all environment variables.
@@ -89,7 +94,7 @@ if __name__ == "__main__":
                 import interface.api_v1.app
 
                 # Start the API.
-                interface.api_v1.app.start()
+                interface.api_v1.app.start(pipeline)
             except Exception as e:
                 logger.error("Could not start api ({0}). Do you have a valid git access token?"
                              .format(str(e)), exc_info=config.EXC_INFO)
@@ -98,11 +103,10 @@ if __name__ == "__main__":
 
         # The frontend is served by the api itself, on the same port.
 
-        # Initialize the configuration.
-        configuration.Configuration()
+        pipeline.auto_start()
 
         # Start the mothership reporting.
-        utils.mothership_interface.start()
+        utils.mothership_interface.start(pipeline)
 
         commits = utils.updater.check_for_updates()
         if commits:
@@ -162,8 +166,8 @@ if __name__ == "__main__":
         exit_code = 1
         logger.critical("A critical error occurred: {0}".format(str(e)), exc_info=config.EXC_INFO)
     finally:
-        if data_layer.configuration is not None:
-            data_layer.configuration.stop()
+        if pipeline is not None:
+            pipeline.stop()
         data_layer.running = False
     # Not part of finally, where it would replace a SystemExit passing through - such as the one of the command line,
     # with 1 for an unknown configuration file or 2 for an invalid option - and with it its exit code.

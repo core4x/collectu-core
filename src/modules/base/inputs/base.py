@@ -5,13 +5,12 @@ The derived child class has to be named 'InputModule', 'TagModule', or 'Variable
 import time
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 # Internal imports.
-import config
 import models
-from modules.base.base import AbstractModule
-from metrics import metrics_registry, data_context_map
+from modules.base.base import AbstractModule, AbstractReceivingModule
+from metrics import current_flow, metrics_registry
 
 
 class AbstractInputModule(AbstractModule):
@@ -50,17 +49,21 @@ class AbstractInputModule(AbstractModule):
         invoked through a metrics-instrumented run() like Tag/Processor/Output modules, so this is
         the one common hook every InputModule passes through to record its own metrics.
 
+        Every data object passed on starts a flow of its own, whichever thread passes it on.
+
         :param data: The data object.
         """
         self._metrics.record_received()
         t0 = time.monotonic()
+        token = current_flow.set(None)
         try:
             super()._call_links(data)
-            self._metrics.record_processing_time(time.monotonic() - t0)
-            self._metrics.record_processed()
+            self._metrics.record_processed(time.monotonic() - t0)
         except Exception:
             self._metrics.record_error()
             raise
+        finally:
+            current_flow.reset(token)
 
 
 class AbstractVariableModule(AbstractModule):
@@ -102,20 +105,24 @@ class AbstractVariableModule(AbstractModule):
         invoked through a metrics-instrumented run() like Tag/Processor/Output modules, so this is
         the one common hook every VariableModule passes through to record its own metrics.
 
+        Every data object passed on starts a flow of its own, whichever thread passes it on.
+
         :param data: The data object.
         """
         self._metrics.record_received()
         t0 = time.monotonic()
+        token = current_flow.set(None)
         try:
             super()._call_links(data)
-            self._metrics.record_processing_time(time.monotonic() - t0)
-            self._metrics.record_processed()
+            self._metrics.record_processed(time.monotonic() - t0)
         except Exception:
             self._metrics.record_error()
             raise
+        finally:
+            current_flow.reset(token)
 
 
-class AbstractTagModule(AbstractModule):
+class AbstractTagModule(AbstractReceivingModule):
     """
     !!!The derived child class has to be named 'TagModule'!!!
 
@@ -126,9 +133,13 @@ class AbstractTagModule(AbstractModule):
 
     to call this base initialization when implementing the TagModule __init__.
 
+    The data objects passed to the module wait in its inbox for the threads of the module, see AbstractReceivingModule.
+    Each gets the key-value pairs _run returns as fields and/or tags, and is passed on to the linked modules.
+
     :param configuration: The configuration object of the tag module.
     :param input_module_instance: The instance of the parent input module if it exists.
     """
+    kind = "tag module"
 
     @dataclass
     class Configuration(models.TagModule):
@@ -141,66 +152,38 @@ class AbstractTagModule(AbstractModule):
         super().__init__(configuration=configuration)
         self.input_module_instance = input_module_instance
         """The input module instance."""
-        self.current_input_data: Optional[models.Data] = None
-        """The currently received data object. Used for replacing dynamic variables with local data."""
-        self._metrics = metrics_registry.register(
-            module_id=configuration.id,
-            module_name=configuration.module_name,
-        )
 
-    def run(self, data: models.Data):
+    def _accept(self, data: models.Data) -> bool:
         """
-        External entry point for passing data into the module.
+        A tag module takes every data object.
 
-        Sets the current input data for dynamic variable resolution, invokes _run to retrieve the generated
-        key-value pairs, and merges them into the data object's fields and/or tags depending on the module configuration.
-        If replace_existing is set, the corresponding fields or tags dict is cleared before merging.
-        The updated data object is then forwarded to all downstream links.
-
-        :param data: The data object to enrich with the tag module's output.
+        :param data: The data object.
+        :returns: True.
         """
-        try:
-            if not self.active:
-                return
+        return True
 
-            ctx = data_context_map.get(data)
-            if ctx is not None:
-                self._metrics.record_link_wait(time.monotonic() - ctx.link_ts)
-            self._metrics.record_received()
+    def _process(self, data: models.Data) -> models.Data:
+        """
+        Invokes _run to retrieve the generated key-value pairs, and merges them into the fields and/or tags of the
+        data object, depending on the module configuration. If replace_existing is set, the corresponding fields or
+        tags dict is cleared before merging.
 
-            # Set the current data object.
-            self.current_input_data = data
-
-            # Execute the module specific logic.
-            # _run is called on the calling thread and there is no queue to hold the data,
-            # so we wait here for the module to be ready.
-            self._await_started()
-            t0 = time.monotonic()
-            key_values = self._invoke(self._run) or {}
-            self._metrics.record_processing_time(time.monotonic() - t0)
-            self._metrics.record_processed()
-
+        :param data: The data object to enrich with the output of the tag module.
+        :returns: The data object, to pass on to the linked modules.
+        """
+        key_values = self._invoke(self._run) or {}
+        if self.configuration.is_field:
+            if self.configuration.replace_existing:
+                data.fields = {}
+        if self.configuration.is_tag:
+            if self.configuration.replace_existing:
+                data.tags = {}
+        for key, value in key_values.items():
             if self.configuration.is_field:
-                if self.configuration.replace_existing:
-                    data.fields = {}
+                data.fields[key] = value
             if self.configuration.is_tag:
-                if self.configuration.replace_existing:
-                    data.tags = {}
-            for key, value in key_values.items():
-                if self.configuration.is_field:
-                    data.fields[key] = value
-                if self.configuration.is_tag:
-                    data.tags[key] = value
-
-            # Call the subsequent links.
-            self._call_links(data)
-            # Reset the current data object.
-            self.current_input_data = None
-        except Exception as e:
-            self._metrics.record_error()
-            self.logger.error("Something went wrong while executing tag module {0} ({1}): {2}"
-                              .format(self.configuration.module_name, self.configuration.id, str(e)),
-                              exc_info=config.EXC_INFO)
+                data.tags[key] = value
+        return data
 
     @abstractmethod
     def _run(self) -> dict[str, Any]:
@@ -219,7 +202,7 @@ class AbstractTagModule(AbstractModule):
                 return {"location": result}
 
         The current input data is accessible via self.current_input_data for resolving dynamic variables.
-        The returned dict is merged into the data object's fields and/or tags by the calling run() method —
+        The returned dict is merged into the data object's fields and/or tags by _process —
         _run itself should not modify the data object directly.
 
         :returns: A dict containing the generated key-value pairs.

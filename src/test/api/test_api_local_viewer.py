@@ -1,6 +1,6 @@
 """
 The local viewer: this app's second account (LOCAL_VIEWER_USERNAME / LOCAL_VIEWER_PASSWORD), for whoever watches the
-machine where there is no hub to sign in with - see interface/api_v1/routers/deps.py.
+machine where there is no hub to sign in with - see interface/api_v1/routers/auth.py.
 
 It signs in with a password like the local administrator, may read what this app shows and use its input forms like a
 viewer of the hub, and nothing else. It has no hub account, and never borrows this app's token to reach the hub.
@@ -12,14 +12,15 @@ from unittest import mock
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 try:
-    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "deps.py")):
+    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "auth.py")):
         raise ImportError("The interface submodule is not checked out.")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    import interface.api_v1.routers.deps as deps
+    import interface.api_v1.routers.auth as auth
     import interface.api_v1.routers.v1.hub_proxy as hub_proxy
     import interface.api_v1.routers.v1.login as login
+    from pipeline import Pipeline
     from interface.api_v1.routers.v1 import api_router
     from test.api.test_api_permissions import ENVIRONMENT, FakeResponse
 
@@ -38,10 +39,10 @@ class TestLocalViewer(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {**ENVIRONMENT, **VIEWER_ENVIRONMENT})
         patcher.start()
         self.addCleanup(patcher.stop)
-        deps.forget_identity()
-        self.addCleanup(deps.forget_identity)
+        auth.forget_identity()
+        self.addCleanup(auth.forget_identity)
         # Nothing of the local accounts asks the hub.
-        patcher = mock.patch.object(deps.session, "get", side_effect=AssertionError("The hub was asked."))
+        patcher = mock.patch.object(auth.session, "get", side_effect=AssertionError("The hub was asked."))
         patcher.start()
         self.addCleanup(patcher.stop)
         patcher = mock.patch.object(hub_proxy.requests, "request", return_value=FakeResponse(body={}))
@@ -49,6 +50,7 @@ class TestLocalViewer(unittest.TestCase):
         self.addCleanup(patcher.stop)
         app = FastAPI()
         app.include_router(api_router, prefix="/api/v1")
+        app.state.pipeline = Pipeline()
         self.client = TestClient(app, base_url="https://testserver")
 
     def _sign_in(self, username: str = "viewer", password: str = "watch"):
@@ -72,7 +74,7 @@ class TestLocalViewer(unittest.TestCase):
     def test_the_local_administrator_still_may_do_everything(self):
         body = self.client.get("/api/v1/login/test-token", headers=self._bearer("admin", "password")).json()
         self.assertEqual(body["username"], "admin")
-        self.assertEqual(body["permissions"], [permission.value for permission in deps.P])
+        self.assertEqual(body["permissions"], [permission.value for permission in auth.P])
         self.assertTrue(body["hub_access"])
 
     def test_the_local_viewer_uses_the_input_forms(self):
@@ -132,7 +134,7 @@ class TestLocalViewer(unittest.TestCase):
         os.environ["LOCAL_VIEWER_USERNAME"] = "admin"
         self.assertEqual(self._sign_in("admin", "watch").status_code, 401)
         body = self.client.get("/api/v1/login/test-token", headers=self._bearer("admin", "password")).json()
-        self.assertEqual(body["permissions"], [permission.value for permission in deps.P])
+        self.assertEqual(body["permissions"], [permission.value for permission in auth.P])
 
     def test_a_token_of_the_local_viewer_never_becomes_the_administrators(self):
         """
@@ -142,7 +144,7 @@ class TestLocalViewer(unittest.TestCase):
         headers = self._bearer()
         # A token this app does not recognize as its own goes to the hub, which did not sign it either.
         refused = FakeResponse(status_code=401, body={"detail": "Could not validate credentials."})
-        with mock.patch.object(deps.session, "get", return_value=refused):
+        with mock.patch.object(auth.session, "get", return_value=refused):
             with mock.patch.dict(os.environ, {"LOCAL_ADMIN_USERNAME": "viewer", "LOCAL_VIEWER_USERNAME": "someone"}):
                 self.assertEqual(self.client.get("/api/v1/login/test-token", headers=headers).status_code, 401)
             with mock.patch.dict(os.environ, {"LOCAL_VIEWER_PASSWORD": ""}):
@@ -162,10 +164,10 @@ class TestLocalViewer(unittest.TestCase):
         Every token named the local administrator then, and named no role.
         """
         token = login.generate_local_token(username="admin", secret_key="secret", minutes_valid=15, aud="access")
-        payload = deps.verify_local_token(token, aud="access")
-        self.assertEqual(payload["role"], deps.LOCAL_ADMINISTRATOR)
+        payload = auth.verify_local_token(token, aud="access")
+        self.assertEqual(payload["role"], auth.LOCAL_ADMINISTRATOR)
         legacy = token_without_role("admin")
-        caller = deps.get_identity(token=legacy)
+        caller = auth.get_identity(token=legacy)
         self.assertTrue(caller.unrestricted)
 
     def test_a_password_that_is_not_ascii_signs_in(self):
@@ -189,12 +191,12 @@ def token_without_role(username: str) -> str:
     import hmac
     import json
 
-    header = deps._b64encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    header = auth._b64encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
     claims = {"sub": username, "iss": "collectu-local", "aud": "access",
               "exp": int((datetime.datetime.now(datetime.UTC) + datetime.timedelta(minutes=15)).timestamp())}
-    payload = deps._b64encode(json.dumps(claims, separators=(",", ":")).encode())
+    payload = auth._b64encode(json.dumps(claims, separators=(",", ":")).encode())
     signature = hmac.new(b"secret", f"{header}.{payload}".encode(), hashlib.sha256).digest()
-    return f"{header}.{payload}.{deps._b64encode(signature)}"
+    return f"{header}.{payload}.{auth._b64encode(signature)}"
 
 
 if __name__ == '__main__':

@@ -10,16 +10,18 @@ from dataclasses import dataclass, field
 # Internal imports.
 import data_layer
 import models
+import configuration_validation
 from models.validations import Range
 from modules.base.processors.base import AbstractProcessorModule
-from test.helpers import AppTestCase, Source, instance, module_config, wait_for
+from test.helpers import AppTestCase, Source, module_config, wait_for
 
 
 class Gauge(AbstractProcessorModule):
     """
-    A dashboard module: it registers itself, and declares the size of its card as the real ones do.
+    A dashboard module: it declares a card, and the size of its card as the real ones do.
     """
     description = "A dashboard module of the tests."
+    card = "bar"
 
     @dataclass
     class Configuration(models.ProcessorModule):
@@ -48,8 +50,6 @@ class Gauge(AbstractProcessorModule):
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
-        self.latest_data = {}
-        data_layer.dashboard_modules.append(self)
         self.starts = 0
 
     def start(self) -> bool:
@@ -81,7 +81,7 @@ class OldGauge(Gauge):
 
 class UserInput(Source):
     """
-    A user input module: its input mask is a card, though it does not register itself - it declares its dashboard.
+    A user input module: its input mask is a card, though it declares no `card` - it declares its dashboard.
     """
 
     @dataclass
@@ -114,9 +114,10 @@ class UserInput(Source):
 
 class Panel(AbstractProcessorModule):
     """
-    A module registering itself as a dashboard module, without declaring the dashboard it is on.
+    A module declaring a card, without declaring the dashboard it is on.
     """
     description = "A dashboard module of the tests without a dashboard."
+    card = "text"
 
     @dataclass
     class Configuration(models.ProcessorModule):
@@ -127,11 +128,6 @@ class Panel(AbstractProcessorModule):
             metadata=dict(description="The width.", required=False,
                           validate=Range(min=1, max=12, exclusive=False)),
             default=6)
-
-    def __init__(self, configuration):
-        super().__init__(configuration=configuration)
-        self.latest_data = {}
-        data_layer.dashboard_modules.append(self)
 
     def _run(self, data: models.Data) -> models.Data:
         return data
@@ -163,9 +159,9 @@ class TestUpdateDashboardLayout(AppTestCase):
     def setUp(self):
         super().setUp()
         data_layer.registered_modules.update(MODULES)
-        self.configuration = self.create_configuration()
-        self.assertEqual(self.configuration.load_configuration_from_stream(json.dumps(PIPELINE)), {})
-        self.assertTrue(wait_for(lambda: instance("gauge").starts == 1))
+        self.create_pipeline()
+        self.assertEqual(self.pipeline.load(json.dumps(PIPELINE)), {})
+        self.assertTrue(wait_for(lambda: self.instance("gauge").starts == 1))
         self.file = os.path.join(self.root, "configuration", "configuration.yml")
 
     def saved(self) -> dict[str, dict]:
@@ -174,25 +170,25 @@ class TestUpdateDashboardLayout(AppTestCase):
         """
         with open(self.file, encoding="utf-8") as file:
             content = file.read()
-        return {module["id"]: module for module in self.configuration.validate_configuration_from_stream(content)[1]}
+        return {module["id"]: module for module in configuration_validation.validate(content)[1]}
 
     def test_a_card_is_moved_and_resized_without_restarting_its_module(self):
-        gauge = instance("gauge")
+        gauge = self.instance("gauge")
 
-        errors = self.configuration.update_dashboard_layout(
+        errors = self.pipeline.update_dashboard_layout(
             [{"id": "gauge", "dashboard_column": 2, "dashboard_row": 5, "width": 10, "height": 7}])
 
         self.assertEqual(errors, {})
-        self.assertIs(instance("gauge"), gauge)
+        self.assertIs(self.instance("gauge"), gauge)
         self.assertEqual(gauge.starts, 1)
         self.assertEqual((gauge.configuration.dashboard_column, gauge.configuration.dashboard_row,
                           gauge.configuration.width, gauge.configuration.height), (2, 5, 10, 7))
-        running = next(module for module in self.configuration.configuration_dict if module["id"] == "gauge")
+        running = next(module for module in self.pipeline.configuration_dict if module["id"] == "gauge")
         self.assertEqual((running["dashboard_column"], running["dashboard_row"], running["width"],
                           running["height"]), (2, 5, 10, 7))
 
     def test_the_layout_is_saved_as_the_startup_configuration(self):
-        self.configuration.update_dashboard_layout([{"id": "gauge", "dashboard_column": 0, "dashboard_row": 3}])
+        self.pipeline.update_dashboard_layout([{"id": "gauge", "dashboard_column": 0, "dashboard_row": 3}])
 
         saved = self.saved()
         self.assertEqual((saved["gauge"]["dashboard_column"], saved["gauge"]["dashboard_row"]), (0, 3))
@@ -200,106 +196,106 @@ class TestUpdateDashboardLayout(AppTestCase):
         self.assertEqual(set(saved), {"source", "gauge", "old", "panel", "mask", "form"})
 
     def test_an_autosave_is_kept_of_every_layout(self):
-        self.work_off_database_queue(self.configuration)
-        before = len(self.configuration.config_db.search("autosave", True))
+        self.pipeline.library.work_off()
+        before = len(self.pipeline.library.config_db.search("autosave", True))
 
-        self.configuration.update_dashboard_layout([{"id": "gauge", "dashboard_column": 0, "dashboard_row": 0}])
-        self.work_off_database_queue(self.configuration)
+        self.pipeline.update_dashboard_layout([{"id": "gauge", "dashboard_column": 0, "dashboard_row": 0}])
+        self.pipeline.library.work_off()
 
-        self.assertEqual(len(self.configuration.config_db.search("autosave", True)), before + 1)
+        self.assertEqual(len(self.pipeline.library.config_db.search("autosave", True)), before + 1)
 
     def test_a_position_of_none_places_the_card_by_its_priority_again(self):
-        self.configuration.update_dashboard_layout([{"id": "gauge", "dashboard_column": 1, "dashboard_row": 1}])
+        self.pipeline.update_dashboard_layout([{"id": "gauge", "dashboard_column": 1, "dashboard_row": 1}])
 
-        errors = self.configuration.update_dashboard_layout(
+        errors = self.pipeline.update_dashboard_layout(
             [{"id": "gauge", "dashboard_column": None, "dashboard_row": None}])
 
         self.assertEqual(errors, {})
-        self.assertIsNone(instance("gauge").configuration.dashboard_column)
+        self.assertIsNone(self.instance("gauge").configuration.dashboard_column)
         self.assertNotIn("dashboard_column", self.saved()["gauge"])
 
     def test_an_input_mask_is_a_card(self):
-        errors = self.configuration.update_dashboard_layout([{"id": "mask", "dashboard_column": 8,
-                                                              "dashboard_row": 0, "height": 3}])
+        errors = self.pipeline.update_dashboard_layout([{"id": "mask", "dashboard_column": 8,
+                                                         "dashboard_row": 0, "height": 3}])
 
         self.assertEqual(errors, {})
-        self.assertEqual(instance("mask").configuration.height, 3)
+        self.assertEqual(self.instance("mask").configuration.height, 3)
 
     def test_a_card_is_known_by_the_dashboard_it_declares_not_by_its_name(self):
-        errors = self.configuration.update_dashboard_layout([{"id": "form", "dashboard_column": 0,
-                                                              "dashboard_row": 2}])
+        errors = self.pipeline.update_dashboard_layout([{"id": "form", "dashboard_column": 0,
+                                                         "dashboard_row": 2}])
 
         self.assertEqual(errors, {})
-        self.assertNotIn(instance("form"), data_layer.dashboard_modules)
-        self.assertEqual((instance("form").configuration.dashboard_column,
-                          instance("form").configuration.dashboard_row), (0, 2))
+        self.assertNotIn(self.instance("form"), self.pipeline.card_modules())
+        self.assertEqual((self.instance("form").configuration.dashboard_column,
+                          self.instance("form").configuration.dashboard_row), (0, 2))
 
-    def test_a_registered_module_is_a_card_without_declaring_its_dashboard(self):
-        errors = self.configuration.update_dashboard_layout([{"id": "panel", "width": 4}])
+    def test_a_module_declaring_a_card_is_one_without_declaring_its_dashboard(self):
+        errors = self.pipeline.update_dashboard_layout([{"id": "panel", "width": 4}])
 
         self.assertEqual(errors, {})
-        self.assertEqual(instance("panel").configuration.width, 4)
+        self.assertEqual(self.instance("panel").configuration.width, 4)
 
     def test_a_module_showing_no_card_is_refused(self):
-        errors = self.configuration.update_dashboard_layout([{"id": "source", "dashboard_column": 0,
-                                                              "dashboard_row": 0}])
+        errors = self.pipeline.update_dashboard_layout([{"id": "source", "dashboard_column": 0,
+                                                         "dashboard_row": 0}])
 
         self.assertEqual(errors, {"source": ["The module does not show a card on a dashboard."]})
 
     def test_an_unknown_module_is_refused(self):
-        errors = self.configuration.update_dashboard_layout([{"id": "gone", "dashboard_column": 0,
-                                                              "dashboard_row": 0}])
+        errors = self.pipeline.update_dashboard_layout([{"id": "gone", "dashboard_column": 0,
+                                                         "dashboard_row": 0}])
 
         self.assertEqual(errors, {"gone": ["There is no running module with the id 'gone'."]})
 
     def test_a_size_the_module_does_not_allow_is_refused(self):
-        errors = self.configuration.update_dashboard_layout([{"id": "gauge", "height": 13}])
+        errors = self.pipeline.update_dashboard_layout([{"id": "gauge", "height": 13}])
 
         self.assertIn("'height'", errors["gauge"][0])
-        self.assertEqual(instance("gauge").configuration.height, 4)
+        self.assertEqual(self.instance("gauge").configuration.height, 4)
 
     def test_what_a_version_of_a_module_does_not_declare_is_refused(self):
         for key, value in (("height", 3), ("dashboard_column", 0), ("dashboard_row", 0)):
             with self.subTest(key=key):
-                errors = self.configuration.update_dashboard_layout([{"id": "old", key: value}])
+                errors = self.pipeline.update_dashboard_layout([{"id": "old", key: value}])
                 self.assertEqual(errors, {"old": ["The module does not declare '{0}'. A newer version of it may: "
                                                   "update the module to place or resize its card.".format(key)]})
 
     def test_an_old_version_of_a_module_is_resized_in_what_it_declares(self):
-        errors = self.configuration.update_dashboard_layout([{"id": "old", "width": 4}])
+        errors = self.pipeline.update_dashboard_layout([{"id": "old", "width": 4}])
 
         self.assertEqual(errors, {})
-        self.assertEqual(instance("old").configuration.width, 4)
+        self.assertEqual(self.instance("old").configuration.width, 4)
 
     def test_a_card_reaching_past_the_last_column_is_refused(self):
-        errors = self.configuration.update_dashboard_layout([{"id": "gauge", "dashboard_column": 5,
-                                                              "dashboard_row": 0}])
+        errors = self.pipeline.update_dashboard_layout([{"id": "gauge", "dashboard_column": 5,
+                                                         "dashboard_row": 0}])
 
         self.assertIn("does not fit on the dashboard", errors["gauge"][0])
 
     def test_a_card_is_placed_by_both_its_column_and_its_row(self):
-        errors = self.configuration.update_dashboard_layout([{"id": "gauge", "dashboard_column": 0}])
+        errors = self.pipeline.update_dashboard_layout([{"id": "gauge", "dashboard_column": 0}])
 
         self.assertIn("by both dashboard_column and dashboard_row", errors["gauge"][0])
 
     def test_only_the_parameters_placing_a_card_are_set(self):
-        errors = self.configuration.update_dashboard_layout([{"id": "gauge", "dashboard": "Line 2"}])
+        errors = self.pipeline.update_dashboard_layout([{"id": "gauge", "dashboard": "Line 2"}])
 
         self.assertEqual(errors, {"gauge": ["'dashboard' does not place a card on a dashboard."]})
 
     def test_a_value_which_is_not_a_whole_number_is_refused(self):
         for value in ("3", 2.5, True):
             with self.subTest(value=value):
-                errors = self.configuration.update_dashboard_layout([{"id": "gauge", "width": value}])
+                errors = self.pipeline.update_dashboard_layout([{"id": "gauge", "width": value}])
                 self.assertIn("has to be a whole number", errors["gauge"][0])
 
     def test_nothing_changes_if_one_card_is_refused(self):
-        errors = self.configuration.update_dashboard_layout(
+        errors = self.pipeline.update_dashboard_layout(
             [{"id": "gauge", "dashboard_column": 0, "dashboard_row": 0},
              {"id": "old", "height": 3}])
 
         self.assertEqual(list(errors), ["old"])
-        self.assertIsNone(instance("gauge").configuration.dashboard_column)
+        self.assertIsNone(self.instance("gauge").configuration.dashboard_column)
         self.assertFalse(os.path.exists(self.file))
 
 

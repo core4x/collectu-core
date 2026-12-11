@@ -19,6 +19,7 @@ from dataclasses import _MISSING_TYPE
 import config
 import data_layer
 import modules
+import utils.data_validation
 
 logger = logging.getLogger(config.APP_NAME.lower() + '.' + __name__)
 """The logger instance."""
@@ -118,6 +119,22 @@ def module_registry_entries(modname: str, module: Any) -> list[tuple[str, Any]]:
             for attribute, registry_key in attributes if hasattr(module, attribute)]
 
 
+def report_broken_requirements(registry_key: str, module_class: Any):
+    """
+    Log a module whose field or tag requirements can not be read - when it is registered, rather than with every data
+    object reaching it. The module is registered all the same.
+
+    :param registry_key: The name the module is registered by.
+    :param module_class: The module class.
+    """
+    for attribute in ("field_requirements", "tag_requirements"):
+        try:
+            utils.data_validation.check_requirements(getattr(module_class, attribute, None) or [])
+        except ChildProcessError as e:
+            logger.error("The {0} of module '{1}' can not be read: {2}"
+                         .format(attribute.replace("_", " "), registry_key, str(e)))
+
+
 def register_module(modname: str, module: Any) -> bool:
     """
     Register the module classes an imported module file exposes.
@@ -129,6 +146,7 @@ def register_module(modname: str, module: Any) -> bool:
     """
     entries = module_registry_entries(modname, module)
     for registry_key, module_class in entries:
+        report_broken_requirements(registry_key, module_class)
         data_layer.registered_modules[registry_key] = module_class
     return bool(entries)
 
@@ -239,6 +257,21 @@ def package_installer() -> str:
     return installer
 
 
+_installations: int = 0
+"""How many installations were run while the app runs, successful or not. Whoever keeps a list of the installed
+packages reads it again once this changed (see `installations`)."""
+
+
+def installations() -> int:
+    """
+    How many installations were run while the app runs, successful or not. A list of the installed packages is out of
+    date once this changed since it was read.
+
+    :returns: The number.
+    """
+    return _installations
+
+
 def install_plugin_requirement(package: str) -> int:
     """
     Installs the given requirement if necessary.
@@ -271,21 +304,26 @@ def install_plugin_requirement(package: str) -> int:
         logger.info("Trying to install package '{0}'...".format(package))
 
         # Either packaging isn't available, or we determined installation is needed.
+        global _installations
         error = ""
-        for installer, command in installer_commands(package):
-            if error:
-                logger.warning("Could not install package '{0}', falling back to {1}: {2}"
-                               .format(package, installer, error))
-            try:
-                result = subprocess.run(command, capture_output=True, text=True, check=True)
-            except (subprocess.CalledProcessError, OSError) as e:
-                # An OSError means the installer could not be started at all.
-                error = getattr(e, "stderr", None) or str(e)
-                continue
-            # uv reports what it installed on stderr, pip on stdout.
-            logger.info("Successfully installed '{0}' with {1}. {2}"
-                        .format(package, installer, (result.stdout + result.stderr).strip()))
-            return 0
+        try:
+            for installer, command in installer_commands(package):
+                if error:
+                    logger.warning("Could not install package '{0}', falling back to {1}: {2}"
+                                   .format(package, installer, error))
+                try:
+                    result = subprocess.run(command, capture_output=True, text=True, check=True)
+                except (subprocess.CalledProcessError, OSError) as e:
+                    # An OSError means the installer could not be started at all.
+                    error = getattr(e, "stderr", None) or str(e)
+                    continue
+                # uv reports what it installed on stderr, pip on stdout.
+                logger.info("Successfully installed '{0}' with {1}. {2}"
+                            .format(package, installer, (result.stdout + result.stderr).strip()))
+                return 0
+        finally:
+            # Counted once the installer is done: a list read meanwhile is read again afterwards.
+            _installations += 1
         logger.error("Could not install package '{0}': {1}".format(package, error))
         return 1
     except Exception as e:
@@ -412,6 +450,7 @@ def load_modules():
                                 logger.warning("A module with the name {0} was already registered and "
                                                "is now overwritten with the one in your custom module folder ({1})."
                                                .format(registry_key, os.environ.get("CUSTOM_MODULE_FOLDER")))
+                            report_broken_requirements(registry_key, module_class)
                             data_layer.registered_modules[registry_key] = module_class
 
     logger.info("Successfully registered {0} modules.".format(str(len(data_layer.registered_modules))))

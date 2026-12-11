@@ -92,7 +92,8 @@ class TestUtilsDataValidation(unittest.TestCase):
         self.assertTrue(utils.data_validation._is_same_data_type(data_type="bools", value=[]))
         self.assertTrue(utils.data_validation._is_same_data_type(data_type="floats", value=[]))
         self.assertTrue(utils.data_validation._is_same_data_type(data_type="ints", value=[]))
-        self.assertRaises(Exception, utils.data_validation._is_same_data_type, "unknown_type", "some value")
+        self.assertRaises(Exception, utils.data_validation._check_data_type, "unknown_type")
+        self.assertRaises(Exception, utils.data_validation._check_data_type, "int/unknown_type")
 
     def test_format_message(self):
         """
@@ -191,6 +192,28 @@ class TestRequirementLanguage(unittest.TestCase):
                 with self.assertRaises(ChildProcessError):
                     utils.data_validation.validate(data={"a": [1]}, requirements=[requirement])
 
+    def test_a_broken_requirement_raises_whatever_the_data(self):
+        # Read once, before any data: a misspelling is reported even for data never reaching it.
+        for requirement in ("(length a ~ 2)", "(key a with tuple)", "(value a ~ 1)", "(key a) xor (key b)"):
+            with self.subTest(requirement=requirement):
+                with self.assertRaises(ChildProcessError):
+                    utils.data_validation.validate(data={}, requirements=[requirement])
+                with self.assertRaises(ChildProcessError):
+                    utils.data_validation.check_requirements(["(key *)", requirement])
+        utils.data_validation.check_requirements(["(key *)", "((key a) or (key b)) and not (key c)"])
+
+    def test_expressions_are_joined_by_and_or_and_not(self):
+        requirement = "((key a) or (key b)) and not (key c)"
+        self.assertTrue(_valid({"a": 1}, requirement))
+        self.assertTrue(_valid({"b": 1}, requirement))
+        self.assertFalse(_valid({"a": 1, "c": 1}, requirement))
+        self.assertFalse(_valid({"d": 1}, requirement))
+
+    def test_the_same_expression_twice_has_its_messages_twice(self):
+        valid, _, messages = utils.data_validation.validate(data={}, requirements=["((key a) or (key a))"])
+        self.assertFalse(valid)
+        self.assertEqual(messages[0]["messages"], ["The key 'a' should be in the data object but wasn't."] * 2)
+
     def test_the_messages_are_flattened_without_duplicates(self):
         messages = [{"requirement": "(key a)", "messages": ["Missing a.", "Missing a."]},
                     {"requirement": "(key b)", "messages": ["Missing b."]},
@@ -201,8 +224,8 @@ class TestRequirementLanguage(unittest.TestCase):
 
 class TestRequirementsAreNoCode(unittest.TestCase):
     """
-    The values compared come from the data - an mqtt payload, an opc ua node - and used to be interpolated into an
-    expression that was evaluated. A value is only ever compared now, and what is evaluated holds no builtins.
+    The values compared come from the data - an mqtt payload, an opc ua node. A value is only ever compared, and what
+    joins the comparisons is read as 'and', 'or' and 'not' only, never run as code.
     """
 
     def test_a_value_is_compared_and_never_run(self):
@@ -221,7 +244,7 @@ class TestRequirementsAreNoCode(unittest.TestCase):
         self.assertFalse(_valid(data, "(key a with int)"))
         self.assertTrue(_valid(data, "(keys == 1)"))
 
-    def test_the_requirement_is_evaluated_without_builtins(self):
+    def test_the_requirement_is_never_run_as_code(self):
         with self.assertRaises(ChildProcessError):
             utils.data_validation.validate(data={"a": 1}, requirements=["(key a) and __import__('os')"])
 

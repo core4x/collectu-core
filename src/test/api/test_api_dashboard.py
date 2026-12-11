@@ -6,6 +6,8 @@ import asyncio
 import dataclasses
 import json
 import os
+import threading
+import time
 import types
 import unittest
 
@@ -13,14 +15,15 @@ import unittest
 import data_layer
 from models.validations import Range
 from test.configuration.test_configuration_dashboard_layout import MODULES, PIPELINE
-from test.helpers import AppTestCase, GlobalStateTestCase, instance, wait_for
+from test.helpers import AppTestCase, GlobalStateTestCase, wait_for
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 try:
-    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "deps.py")):
+    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "auth.py")):
         raise ImportError("The interface submodule is not checked out.")
     import interface.api_v1.routers.v1.dashboard as dashboard
+    import interface.api_v1.routers.v1.streaming as streaming
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -33,9 +36,9 @@ except ImportError:
     api_available = False
 
 
-def visualization(module_id: str, card_content: dict | None = None, card: str | None = None, **configuration):
+def visualization(module_id: str, card_content: dict | None = None, card: str | None = "text", **configuration):
     """
-    A registered dashboard module, as the stream reads it.
+    A dashboard module, as the stream reads it.
 
     :param module_id: The id of the module.
     :param card_content: What the module shows, empty until its first data object.
@@ -47,6 +50,13 @@ def visualization(module_id: str, card_content: dict | None = None, card: str | 
     values.update(configuration)
     module_class = type("Visualization", (types.SimpleNamespace,), {"card": card})
     return module_class(configuration=types.SimpleNamespace(**values), card_content=card_content or {})
+
+
+def run(pipeline, *modules):
+    """
+    Make the modules the ones running in a pipeline.
+    """
+    pipeline.modules = {module.configuration.id: module for module in modules}
 
 
 class Request:
@@ -71,15 +81,17 @@ class Request:
         return False
 
 
-def records(request: Request) -> list[tuple[str, dict]]:
+def records(pipeline, request: Request) -> list[tuple[str, dict]]:
     """
     Everything the stream sends until the client disconnects.
 
+    :param pipeline: The pipeline whose modules the stream shows.
+    :param request: The connection.
     :returns: The event name and the parsed payload of each record, in order.
     """
 
     async def collect():
-        return [record async for record in dashboard.dashboard_stream_generator(request)]
+        return [record async for record in dashboard.dashboard_stream_generator(request, pipeline)]
 
     parsed = []
     for record in asyncio.run(collect()):
@@ -98,25 +110,28 @@ class TestDashboardLayout(GlobalStateTestCase):
 
     def setUp(self):
         super().setUp()
-        # One round of the stream is enough to read what it sends, and the tests need several.
-        self.addCleanup(setattr, dashboard, "POLL_INTERVAL_SECONDS", dashboard.POLL_INTERVAL_SECONDS)
-        dashboard.POLL_INTERVAL_SECONDS = 0
+        # One round of the stream is enough to read what it sends, and the tests need several: each round looks
+        # at once, as it does for a change nobody announced.
+        self.addCleanup(setattr, dashboard, "MIN_INTERVAL_SECONDS", dashboard.MIN_INTERVAL_SECONDS)
+        dashboard.MIN_INTERVAL_SECONDS = 0
+        self.addCleanup(setattr, streaming, "WAIT_SECONDS", streaming.WAIT_SECONDS)
+        streaming.WAIT_SECONDS = 0
 
     def test_a_module_without_data_is_in_the_layout(self):
-        data_layer.dashboard_modules = [visualization("image", dashboard="Line 1", width=8, height=6,
-                                                      start_priority=3, name="Camera", description="The camera.")]
+        run(self.pipeline, visualization("image", card="image", dashboard="Line 1", width=8, height=6,
+                                         start_priority=3, name="Camera", description="The camera."))
 
-        sent = records(Request(rounds=1))
+        sent = records(self.pipeline, Request(rounds=1))
 
-        self.assertEqual(sent, [("layout", {"modules": [{"id": "image", "dashboard": "Line 1", "type": None,
+        self.assertEqual(sent, [("layout", {"modules": [{"id": "image", "dashboard": "Line 1", "type": "image",
                                                          "width": 8, "height": 6, "width_limits": None,
                                                          "height_limits": None, "start_priority": 3, "active": True,
                                                          "name": "Camera", "description": "The camera."}]})])
 
     def test_the_stream_sends_no_data_of_a_card(self):
-        data_layer.dashboard_modules = [visualization("text", {"id": "text", "type": "text", "value": 1})]
+        run(self.pipeline, visualization("text", {"id": "text", "type": "text", "value": 1}))
 
-        sent = records(Request(rounds=3))
+        sent = records(self.pipeline, Request(rounds=3))
 
         self.assertEqual([event for event, _ in sent], ["layout"])
         self.assertEqual(sent[0][1]["modules"][0]["type"], "text")
@@ -126,32 +141,53 @@ class TestDashboardLayout(GlobalStateTestCase):
 
         self.assertEqual(modules[0]["type"], "image")
 
-    def test_a_module_declaring_no_card_takes_its_type_from_what_it_shows(self):
-        old = visualization("old", card_content=None)
-        self.assertIsNone(dashboard.dashboard_layout([old])["modules"][0]["type"])
+    def test_a_module_declaring_no_card_is_none_whatever_it_shows(self):
+        run(self.pipeline, visualization("source", {"id": "source", "type": "text"}, card=None), visualization("text"))
 
-        old.card_content = {"type": "text"}
+        sent = records(self.pipeline, Request(rounds=1))
 
-        self.assertEqual(dashboard.dashboard_layout([old])["modules"][0]["type"], "text")
+        self.assertEqual([module["id"] for module in sent[0][1]["modules"]], ["text"])
 
     def test_the_layout_is_sent_again_only_when_it_changes(self):
         image = visualization("image")
         text = visualization("text")
-        data_layer.dashboard_modules = [image, text]
+        run(self.pipeline, image, text)
 
         def before_round(number: int):
             if number == 2:
                 # The text module is removed from the configuration.
-                data_layer.dashboard_modules.remove(text)
+                del self.pipeline.modules["text"]
 
-        sent = records(Request(rounds=4, before_round=before_round))
+        sent = records(self.pipeline, Request(rounds=4, before_round=before_round))
 
         layouts = [[module["id"] for module in payload["modules"]] for event, payload in sent if event == "layout"]
         self.assertEqual(layouts, [["image", "text"], ["image"]])
 
+    def test_a_change_of_the_pipeline_is_sent_at_once(self):
+        """
+        Not with the next look the stream takes anyway, half a minute later here: the pipeline tells it.
+        """
+        streaming.WAIT_SECONDS = 30
+        run(self.pipeline, visualization("image"), visualization("text"))
+
+        async def two_layouts() -> list[str]:
+            sent = []
+            async for record in dashboard.dashboard_stream_generator(Request(rounds=10), self.pipeline):
+                sent.append(record)
+                if len(sent) == 2:
+                    return sent
+                threading.Timer(0.05, self.pipeline._forget_module, args=("text",)).start()
+
+        started = time.monotonic()
+        sent = asyncio.run(asyncio.wait_for(two_layouts(), timeout=10))
+
+        self.assertLess(time.monotonic() - started, 5)
+        layouts = [[module["id"] for module in json.loads(record.split("data: ", 1)[1])["modules"]] for record in sent]
+        self.assertEqual(layouts, [["image", "text"], ["image"]])
+
     def test_an_empty_dashboard_still_gets_a_layout(self):
         # So the cards of a configuration that had dashboard modules are dropped by a dashboard still showing them.
-        self.assertEqual(records(Request(rounds=1)), [("layout", {"modules": []})])
+        self.assertEqual(records(self.pipeline, Request(rounds=1)), [("layout", {"modules": []})])
 
     def test_a_module_without_a_height_is_laid_out_without_one(self):
         module = visualization("old")
@@ -186,7 +222,8 @@ class TestDashboardLayout(GlobalStateTestCase):
             name: str = ""
             description: str = ""
 
-        modules = dashboard.dashboard_layout([types.SimpleNamespace(configuration=Configuration())])["modules"]
+        chart = type("Chart", (types.SimpleNamespace,), {"card": "bar"})(configuration=Configuration())
+        modules = dashboard.dashboard_layout([chart])["modules"]
 
         self.assertEqual((modules[0]["width_limits"], modules[0]["height_limits"]), ([1, 12], [1, 12]))
 
@@ -216,11 +253,12 @@ class TestUpdateLayout(AppTestCase):
         super().setUp()
         os.environ["API_AUTHENTICATION"] = "0"
         data_layer.registered_modules.update(MODULES)
-        self.configuration = self.create_configuration()
-        self.assertEqual(self.configuration.load_configuration_from_stream(json.dumps(PIPELINE)), {})
-        self.assertTrue(wait_for(lambda: instance("gauge").starts == 1))
+        self.create_pipeline()
+        self.assertEqual(self.pipeline.load(json.dumps(PIPELINE)), {})
+        self.assertTrue(wait_for(lambda: self.instance("gauge").starts == 1))
         app = FastAPI()
         app.include_router(api_router, prefix="/api/v1")
+        app.state.pipeline = self.pipeline
         self.client = TestClient(app, base_url="https://testserver")
 
     def test_the_cards_are_moved_and_the_stream_follows(self):
@@ -229,12 +267,13 @@ class TestUpdateLayout(AppTestCase):
             {"id": "old", "width": 4}]})
 
         self.assertEqual(response.status_code, 204)
-        modules = {module["id"]: module for module in dashboard.dashboard_layout(data_layer.dashboard_modules)["modules"]}
+        layout = dashboard.dashboard_layout(self.pipeline.card_modules())
+        modules = {module["id"]: module for module in layout["modules"]}
         self.assertEqual((modules["gauge"]["dashboard_column"], modules["gauge"]["height"]), (4, 6))
         self.assertEqual(modules["gauge"]["height_limits"], [1, 12])
         self.assertEqual((modules["old"]["width"], modules["old"]["height"]), (4, None))
         self.assertNotIn("dashboard_column", modules["old"])
-        self.assertEqual(instance("gauge").starts, 1, "Moving a card does not restart its module.")
+        self.assertEqual(self.instance("gauge").starts, 1, "Moving a card does not restart its module.")
 
     def test_a_position_of_null_is_removed_while_a_parameter_left_out_is_kept(self):
         self.client.put("/api/v1/dashboard/layout", json={"cards": [
@@ -244,7 +283,7 @@ class TestUpdateLayout(AppTestCase):
             {"id": "gauge", "dashboard_column": None, "dashboard_row": None}]})
 
         self.assertEqual(response.status_code, 204)
-        configuration = instance("gauge").configuration
+        configuration = self.instance("gauge").configuration
         self.assertEqual((configuration.dashboard_column, configuration.height), (None, 6))
 
     def test_an_input_mask_is_moved_and_lists_where_it_is(self):
@@ -266,7 +305,7 @@ class TestUpdateLayout(AppTestCase):
                                                       "msg": "The module does not declare 'height'. A newer version "
                                                              "of it may: update the module to place or resize its "
                                                              "card."}])
-        self.assertIsNone(instance("gauge").configuration.dashboard_column)
+        self.assertIsNone(self.instance("gauge").configuration.dashboard_column)
 
     def test_only_whole_numbers_and_known_parameters_are_taken(self):
         for card in ({"id": "gauge", "width": "4"}, {"id": "gauge", "width": 4.5}, {"id": "gauge", "colour": "red"}):

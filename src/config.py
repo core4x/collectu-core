@@ -127,9 +127,9 @@ HUB_APP_SIGN_IN_TOKEN_ADDRESS: str = os.getenv("HUB_APP_SIGN_IN_TOKEN_ADDRESS", 
 HUB_IDENTITY_CACHE_SECONDS: int = int(os.getenv("HUB_IDENTITY_CACHE_SECONDS", 30))
 """How long this app takes for granted what the hub answered about a caller, in seconds. Used for api authentication.
 
-Every request of a hub account used to cost two requests to the hub. Now the hub is asked once per caller and this
-long: a page of the interface loads with one question instead of dozens, and a right taken away at the hub is gone
-here after this time at the latest. 0 asks the hub on every request again."""
+The hub is asked once per caller and this long, so a page of the interface loads with one question to the hub instead
+of dozens, and a right taken away at the hub is gone here after this time at the latest. 0 asks the hub on every
+request."""
 
 HUB_IDENTITY_GRACE_SECONDS: int = int(os.getenv("HUB_IDENTITY_GRACE_SECONDS", 300))
 """How long past HUB_IDENTITY_CACHE_SECONDS the last answer of the hub about a caller still counts while the hub can

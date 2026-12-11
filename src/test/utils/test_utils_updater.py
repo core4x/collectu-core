@@ -410,8 +410,8 @@ class TestUpdateApp(_RepositoryTestCase):
 
     def test_a_stash_of_the_user_is_left_alone(self):
         """
-        On a clean working tree nothing is stashed - and the stash popped afterwards used to be one the user had
-        made by hand, which applied unrelated changes on top of the update.
+        On a clean working tree nothing is stashed - so no stash is popped afterwards, which would be one the user had
+        made by hand and would apply unrelated changes on top of the update.
         """
         _write(os.path.join(self.installation, "README.md"), "Work in progress.\n")
         _git(self.installation, "stash", "push", "--message", "the user's own")

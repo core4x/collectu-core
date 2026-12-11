@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 # Internal imports.
-import data_layer
 import models
 import utils.hub_connection
 from test.helpers import GlobalStateTestCase
@@ -18,7 +17,7 @@ import requests
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 try:
-    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "deps.py")):
+    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "auth.py")):
         raise ImportError("The interface submodule is not checked out.")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -50,6 +49,7 @@ class ModuleApiTestCase(GlobalStateTestCase):
         os.environ["HUB_API_ACCESS_TOKEN"] = "the-apps-own-token"
         app = FastAPI()
         app.include_router(api_router, prefix="/api/v1")
+        app.state.pipeline = self.pipeline
         self.client = TestClient(app, base_url="https://testserver")
 
     def _search(self, **search_modules):
@@ -133,15 +133,14 @@ class TestModuleData(ModuleApiTestCase):
 
     def setUp(self):
         super().setUp()
-        data_layer.module_data["source"] = SimpleNamespace(
+        self.put("source", SimpleNamespace(
             configuration=models.ProcessorModule(id="source", module_name="processors.test.module_1"),
-            last_data=models.Data(measurement="pressure", fields={"value": 7}), latest_log=None)
+            last_data=models.Data(measurement="pressure", fields={"value": 7})))
 
     def test_the_data_of_a_module_is_its_last_data(self):
         body = self.client.get("/api/v1/module/data/source").json()
 
         self.assertEqual(body["last_data"]["fields"], {"value": 7})
-        self.assertNotIn("latest_data", body)
 
     def test_the_data_of_all_modules_is_their_last_data(self):
         body = self.client.get("/api/v1/module/data").json()

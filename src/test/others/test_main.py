@@ -83,7 +83,7 @@ class TestMain(unittest.TestCase):
         parser = configparser.ConfigParser()
         parser.read(os.path.join(self.root, config.SETTINGS_FILENAME), encoding="utf-8")
         settings = parser["env"]
-        # The app id is kept in the data directory, and the settings file names it no longer.
+        # The app id is kept in the data directory, not in the settings file.
         self.assertNotIn("app_id", settings)
         with open(os.path.join(self.root, "data", "app_id"), encoding="utf-8") as file:
             app_id = file.read().strip()

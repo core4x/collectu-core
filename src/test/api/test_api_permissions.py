@@ -1,7 +1,7 @@
 """
 What each route of the api takes, and how a caller's permissions are established.
 
-The routes are this app's and the permissions collectu-hub-api's - see interface/api_v1/routers/deps.py. `EXPECTED`
+The routes are this app's and the permissions collectu-hub-api's - see interface/api_v1/routers/auth.py. `EXPECTED`
 below is the whole of what the routes take, in one place to review: a route added without saying what it takes fails
 `test_every_route_says_what_it_takes` rather than being open, and one whose permissions change fails
 `test_what_each_route_takes` until the table says so too.
@@ -17,7 +17,7 @@ from unittest import mock
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 try:
-    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "deps.py")):
+    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "auth.py")):
         raise ImportError("The interface submodule is not checked out.")
     import requests
     from fastapi import FastAPI, HTTPException
@@ -25,12 +25,13 @@ try:
     from fastapi.routing import APIRoute, iter_route_contexts
     from fastapi.testclient import TestClient
 
-    import interface.api_v1.routers.deps as deps
+    import interface.api_v1.routers.auth as auth
     import interface.api_v1.routers.v1.hub_proxy as hub_proxy
     import interface.api_v1.routers.v1.login as login
+    from pipeline import Pipeline
     from interface.api_v1.routers.v1 import api_router
 
-    P = deps.P
+    P = auth.P
     api_available = True
 except ImportError:
     # `interface` is a submodule, which CI does not check out, and FastAPI is among the submodule's requirements
@@ -195,7 +196,7 @@ def identity(*permissions: str):
     :param permissions: What the hub answered.
     :return: The identity.
     """
-    return deps._identity(username="", held=permissions, unrestricted=False, authentication_required=True,
+    return auth._identity(username="", held=permissions, unrestricted=False, authentication_required=True,
                           owner_id=OWNER_ID, hub_token=HUB_TOKEN)
 
 
@@ -205,7 +206,7 @@ def local_administrator():
 
     :return: The identity.
     """
-    return deps._identity(username="admin", held=(), unrestricted=True, authentication_required=True)
+    return auth._identity(username="admin", held=(), unrestricted=True, authentication_required=True)
 
 
 def local_token(username: str = "admin", secret_key: str = "secret", aud: str = "access") -> str:
@@ -234,10 +235,11 @@ class TestRouteDeclarations(unittest.TestCase):
     def setUpClass(cls):
         app = FastAPI()
         app.include_router(api_router, prefix="/api/v1")
+        app.state.pipeline = Pipeline()
         # Not `app.routes`, which holds an included router as one entry of its own since FastAPI 0.14x.
         cls.routes = [route for route in iter_route_contexts(app.routes) if isinstance(route.original_route, APIRoute)]
-        schema = deps.document_permissions(get_openapi(title="test", version="1", routes=app.routes))
-        cls.declared = {(method.upper(), path): operation.get(deps.PERMISSIONS_EXTENSION)
+        schema = auth.document_permissions(get_openapi(title="test", version="1", routes=app.routes))
+        cls.declared = {(method.upper(), path): operation.get(auth.PERMISSIONS_EXTENSION)
                         for path, item in schema["paths"].items() for method, operation in item.items()}
 
     def test_every_route_says_what_it_takes(self):
@@ -251,7 +253,7 @@ class TestRouteDeclarations(unittest.TestCase):
                 # `path_format`, as the OpenAPI document names it: `{path}` rather than `{path:path}`.
                 checked.add((method, route.path_format))
                 with self.subTest(method=method, path=route.path_format):
-                    count = _count(route.dependant, deps.authorize)
+                    count = _count(route.dependant, auth.authorize)
                     self.assertEqual(count, 0 if (method, route.path_format) in NO_CALLER else 1)
         self.assertEqual(checked, set(EXPECTED) | NO_CALLER, "Every route was checked, and only those.")
 
@@ -287,7 +289,7 @@ def _count(dependant, call) -> int:
 @unittest.skipUnless(api_available, "The interface submodule or FastAPI is not available.")
 class TestIdentity(unittest.TestCase):
     """
-    Who a caller is, and what they may do - `deps.get_identity`.
+    Who a caller is, and what they may do - `auth.get_identity`.
     """
 
     def setUp(self):
@@ -295,30 +297,30 @@ class TestIdentity(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         # What the hub answered about a caller is kept for a moment - not from one test to the next.
-        deps.forget_identity()
-        self.addCleanup(deps.forget_identity)
+        auth.forget_identity()
+        self.addCleanup(auth.forget_identity)
 
     def _hub(self, **kwargs):
-        patcher = mock.patch.object(deps.session, "get", side_effect=hub(**kwargs))
+        patcher = mock.patch.object(auth.session, "get", side_effect=hub(**kwargs))
         get = patcher.start()
         self.addCleanup(patcher.stop)
         return get
 
     def test_without_authentication_anybody_may_do_everything(self):
         os.environ["API_AUTHENTICATION"] = "0"
-        caller = deps.get_identity(token=None)
+        caller = auth.get_identity(token=None)
         self.assertTrue(caller.unrestricted)
         self.assertFalse(caller.authentication_required)
         self.assertEqual(caller.permissions, [permission.value for permission in P])
 
     def test_a_request_without_a_token_is_refused(self):
         with self.assertRaises(HTTPException) as refused:
-            deps.get_identity(token=None)
+            auth.get_identity(token=None)
         self.assertEqual(refused.exception.status_code, 401)
 
     def test_the_local_administrator_may_do_everything(self):
         get = self._hub(permissions=[])
-        caller = deps.get_identity(token=local_token())
+        caller = auth.get_identity(token=local_token())
         self.assertTrue(caller.unrestricted)
         self.assertEqual(caller.username, "admin")
         self.assertEqual(caller.permissions, [permission.value for permission in P])
@@ -332,20 +334,20 @@ class TestIdentity(unittest.TestCase):
         anybody can compute.
         """
         os.environ["LOCAL_ADMIN_SECRET_KEY"] = ""
-        self.assertIsNone(deps.verify_local_token(local_token(secret_key=""), aud="access"))
+        self.assertIsNone(auth.verify_local_token(local_token(secret_key=""), aud="access"))
 
     def test_a_local_token_signs_in_only_the_local_administrator_there_is(self):
         token = local_token()
-        self.assertIsNotNone(deps.verify_local_token(token, aud="access"))
-        self.assertIsNone(deps.verify_local_token(token, aud="refresh"))
+        self.assertIsNotNone(auth.verify_local_token(token, aud="access"))
+        self.assertIsNone(auth.verify_local_token(token, aud="refresh"))
         with mock.patch.dict(os.environ, {"LOCAL_ADMIN_USERNAME": "somebody-else"}):
-            self.assertIsNone(deps.verify_local_token(token, aud="access"))
+            self.assertIsNone(auth.verify_local_token(token, aud="access"))
         with mock.patch.dict(os.environ, {"LOCAL_ADMIN_PASSWORD": ""}):
-            self.assertIsNone(deps.verify_local_token(token, aud="access"))
+            self.assertIsNone(auth.verify_local_token(token, aud="access"))
 
     def test_a_hub_caller_may_do_what_the_hub_answers(self):
         self._hub(permissions=VIEWER + ["configuration:create"])
-        caller = deps.get_identity(token="hub-token")
+        caller = auth.get_identity(token="hub-token")
         self.assertFalse(caller.unrestricted)
         self.assertEqual(caller.permissions,
                          ["app:read", "module:read", "configuration:read", "configuration:create"],
@@ -366,7 +368,7 @@ class TestIdentity(unittest.TestCase):
         """
         calls = []
         self._hub(permissions=VIEWER, calls=calls)
-        caller = deps.get_identity(token="hub-token")
+        caller = auth.get_identity(token="hub-token")
         [(url, _, headers)] = calls
         self.assertTrue(url.endswith("/app/app_id/" + APP_ID + "/access"))
         self.assertEqual(headers["Authorization"], "Bearer hub-token")
@@ -374,12 +376,12 @@ class TestIdentity(unittest.TestCase):
 
     def test_what_the_hub_answered_is_kept_for_a_moment(self):
         """
-        A page of the interface makes a dozen requests, and each used to ask the hub twice.
+        A page of the interface makes a dozen requests, which should not each ask the hub.
         """
         get = self._hub(permissions=VIEWER)
-        first = deps.get_identity(token="hub-token")
-        again = deps.get_identity(token="hub-token")
-        other = deps.get_identity(token="another-token")
+        first = auth.get_identity(token="hub-token")
+        again = auth.get_identity(token="hub-token")
+        other = auth.get_identity(token="another-token")
         self.assertEqual(get.call_count, 2, "Once per caller.")
         self.assertEqual(again.permissions, first.permissions)
         self.assertEqual((again.hub_token, other.hub_token), ("hub-token", "another-token"))
@@ -389,23 +391,23 @@ class TestIdentity(unittest.TestCase):
         Which is how long a right taken away at the hub can still be used here.
         """
         clock = [1000.0]
-        with mock.patch.object(deps, "_monotonic", side_effect=lambda: clock[0]):
+        with mock.patch.object(auth, "_monotonic", side_effect=lambda: clock[0]):
             self._hub(permissions=VIEWER + ["task:create"])
-            self.assertTrue(deps.get_identity(token="hub-token").has(P.TASK_CREATE))
-            clock[0] += deps.config.HUB_IDENTITY_CACHE_SECONDS - 1
-            with mock.patch.object(deps.session, "get", side_effect=hub(permissions=VIEWER)) as get:
-                self.assertTrue(deps.get_identity(token="hub-token").has(P.TASK_CREATE))
+            self.assertTrue(auth.get_identity(token="hub-token").has(P.TASK_CREATE))
+            clock[0] += auth.config.HUB_IDENTITY_CACHE_SECONDS - 1
+            with mock.patch.object(auth.session, "get", side_effect=hub(permissions=VIEWER)) as get:
+                self.assertTrue(auth.get_identity(token="hub-token").has(P.TASK_CREATE))
                 get.assert_not_called()
                 clock[0] += 2
-                self.assertFalse(deps.get_identity(token="hub-token").has(P.TASK_CREATE))
+                self.assertFalse(auth.get_identity(token="hub-token").has(P.TASK_CREATE))
                 get.assert_called_once()
 
     def test_nothing_is_kept_where_keeping_is_switched_off(self):
         get = self._hub(permissions=VIEWER)
-        with mock.patch.object(deps.config, "HUB_IDENTITY_CACHE_SECONDS", 0), \
-                mock.patch.object(deps.config, "HUB_IDENTITY_GRACE_SECONDS", 0):
-            deps.get_identity(token="hub-token")
-            deps.get_identity(token="hub-token")
+        with mock.patch.object(auth.config, "HUB_IDENTITY_CACHE_SECONDS", 0), \
+                mock.patch.object(auth.config, "HUB_IDENTITY_GRACE_SECONDS", 0):
+            auth.get_identity(token="hub-token")
+            auth.get_identity(token="hub-token")
         self.assertEqual(get.call_count, 2)
 
     def test_a_caller_the_hub_refuses_is_refused_at_once(self):
@@ -413,22 +415,22 @@ class TestIdentity(unittest.TestCase):
         Remembered or not: an answer of the hub is never stretched over a refusal of the hub.
         """
         clock = [1000.0]
-        with mock.patch.object(deps, "_monotonic", side_effect=lambda: clock[0]):
+        with mock.patch.object(auth, "_monotonic", side_effect=lambda: clock[0]):
             self._hub(permissions=VIEWER)
-            deps.get_identity(token="hub-token")
-            clock[0] += deps.config.HUB_IDENTITY_CACHE_SECONDS + 1
+            auth.get_identity(token="hub-token")
+            clock[0] += auth.config.HUB_IDENTITY_CACHE_SECONDS + 1
             # A user or an organization that is no longer active is answered 400 by the hub - a refusal as well.
             for status_code, answered in ((400, 403), (401, 401), (403, 403)):
                 with self.subTest(status_code=status_code), \
-                        mock.patch.object(deps.session, "get", return_value=FakeResponse(status_code=status_code,
+                        mock.patch.object(auth.session, "get", return_value=FakeResponse(status_code=status_code,
                                                                                          body={})):
                     with self.assertRaises(HTTPException) as refused:
-                        deps.get_identity(token="hub-token")
+                        auth.get_identity(token="hub-token")
                     self.assertEqual(refused.exception.status_code, answered)
             # And what was remembered is gone: a hub that can not be reached now does not bring it back.
-            with mock.patch.object(deps.session, "get", side_effect=requests.ConnectionError()):
+            with mock.patch.object(auth.session, "get", side_effect=requests.ConnectionError()):
                 with self.assertRaises(HTTPException) as refused:
-                    deps.get_identity(token="hub-token")
+                    auth.get_identity(token="hub-token")
             self.assertEqual(refused.exception.status_code, 503)
 
     def test_whoever_is_working_here_stays_while_the_hub_can_not_be_reached(self):
@@ -437,26 +439,26 @@ class TestIdentity(unittest.TestCase):
         """
         clock = [1000.0]
         unreachable = [requests.ConnectionError(), FakeResponse(status_code=502, raw=b"<html>Bad Gateway</html>")]
-        with mock.patch.object(deps, "_monotonic", side_effect=lambda: clock[0]):
+        with mock.patch.object(auth, "_monotonic", side_effect=lambda: clock[0]):
             self._hub(permissions=VIEWER)
-            deps.get_identity(token="hub-token")
-            clock[0] += deps.config.HUB_IDENTITY_CACHE_SECONDS + 1
+            auth.get_identity(token="hub-token")
+            clock[0] += auth.config.HUB_IDENTITY_CACHE_SECONDS + 1
             for answer in unreachable:
-                with self.subTest(answer=answer), mock.patch.object(deps.session, "get", side_effect=[answer]):
-                    caller = deps.get_identity(token="hub-token")
+                with self.subTest(answer=answer), mock.patch.object(auth.session, "get", side_effect=[answer]):
+                    caller = auth.get_identity(token="hub-token")
                     self.assertEqual(caller.permissions, ["app:read", "module:read", "configuration:read"])
-            clock[0] += deps.config.HUB_IDENTITY_GRACE_SECONDS
-            with mock.patch.object(deps.session, "get", side_effect=requests.ConnectionError()):
+            clock[0] += auth.config.HUB_IDENTITY_GRACE_SECONDS
+            with mock.patch.object(auth.session, "get", side_effect=requests.ConnectionError()):
                 with self.assertRaises(HTTPException) as refused:
-                    deps.get_identity(token="hub-token")
+                    auth.get_identity(token="hub-token")
             self.assertEqual(refused.exception.status_code, 503)
 
     def test_a_caller_never_seen_is_not_let_in_while_the_hub_can_not_be_reached(self):
         self._hub(permissions=VIEWER)
-        deps.get_identity(token="hub-token")
-        with mock.patch.object(deps.session, "get", side_effect=requests.ConnectionError()):
+        auth.get_identity(token="hub-token")
+        with mock.patch.object(auth.session, "get", side_effect=requests.ConnectionError()):
             with self.assertRaises(HTTPException) as refused:
-                deps.get_identity(token="a-stranger")
+                auth.get_identity(token="a-stranger")
         self.assertEqual(refused.exception.status_code, 503)
 
     def test_an_answer_is_not_kept_past_the_expiry_the_token_names(self):
@@ -466,43 +468,43 @@ class TestIdentity(unittest.TestCase):
         """
         expiring = jwt_like({"sub": "alice", "exp": 2000})
         clock, wall = [1000.0], [1990.0]
-        with mock.patch.object(deps, "_monotonic", side_effect=lambda: clock[0]), \
-                mock.patch.object(deps, "_now", side_effect=lambda: wall[0]):
+        with mock.patch.object(auth, "_monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(auth, "_now", side_effect=lambda: wall[0]):
             self._hub(permissions=VIEWER)
-            deps.get_identity(token=expiring)
+            auth.get_identity(token=expiring)
             clock[0] += 5
             wall[0] += 15
-            with mock.patch.object(deps.session, "get", side_effect=requests.ConnectionError()) as get:
+            with mock.patch.object(auth.session, "get", side_effect=requests.ConnectionError()) as get:
                 with self.assertRaises(HTTPException) as refused:
-                    deps.get_identity(token=expiring)
+                    auth.get_identity(token=expiring)
                 get.assert_called_once()
             self.assertEqual(refused.exception.status_code, 503)
 
     def test_the_token_itself_is_not_kept(self):
         self._hub(permissions=VIEWER)
-        deps.get_identity(token="hub-token")
-        self.assertNotIn("hub-token", repr(dict(deps._answers)))
+        auth.get_identity(token="hub-token")
+        self.assertNotIn("hub-token", repr(dict(auth._answers)))
 
     def test_only_so_many_answers_are_kept(self):
         self._hub(permissions=VIEWER)
-        with mock.patch.object(deps, "MAX_KNOWN_CALLERS", 3):
+        with mock.patch.object(auth, "MAX_KNOWN_CALLERS", 3):
             for number in range(5):
-                deps.get_identity(token=f"token-{number}")
-        self.assertEqual(len(deps._answers), 3)
-        self.assertIn(deps._key("token-4"), deps._answers)
-        self.assertNotIn(deps._key("token-0"), deps._answers)
+                auth.get_identity(token=f"token-{number}")
+        self.assertEqual(len(auth._answers), 3)
+        self.assertIn(auth._key("token-4"), auth._answers)
+        self.assertNotIn(auth._key("token-0"), auth._answers)
 
     def test_each_caller_is_asked_about_with_their_own_token(self):
         """
-        The session is shared by every caller. The token used to be written into its headers and read back by the
-        request after, so two callers at once could be answered for each other's tokens.
+        The session is shared by every caller, so the token goes with each request rather than into the headers of
+        the session - where two callers at once could be answered for each other's tokens.
         """
         calls = []
         self._hub(permissions=VIEWER, calls=calls)
-        deps.get_identity(token="first")
-        deps.get_identity(token="second")
+        auth.get_identity(token="first")
+        auth.get_identity(token="second")
         self.assertEqual([headers["Authorization"] for _, _, headers in calls], ["Bearer first", "Bearer second"])
-        self.assertNotIn("Authorization", deps.session.headers)
+        self.assertNotIn("Authorization", auth.session.headers)
 
     def test_no_cookie_of_one_callers_answer_is_sent_for_the_next(self):
         """
@@ -510,9 +512,9 @@ class TestIdentity(unittest.TestCase):
         """
         headers = http.client.parse_headers(io.BytesIO(b"Set-Cookie: session=of-the-first-caller; Path=/\r\n\r\n"))
         request = requests.Request("GET", "https://api.collectu.de/api/v1/role/effective").prepare()
-        deps.session.cookies.extract_cookies(requests.cookies.MockResponse(headers),
+        auth.session.cookies.extract_cookies(requests.cookies.MockResponse(headers),
                                              requests.cookies.MockRequest(request))
-        self.assertEqual(len(deps.session.cookies), 0)
+        self.assertEqual(len(auth.session.cookies), 0)
 
     def test_an_answer_without_an_owner_is_not_taken(self):
         """
@@ -521,7 +523,7 @@ class TestIdentity(unittest.TestCase):
         """
         self._hub(permissions=VIEWER, app_owner_id=None)
         with self.assertRaises(HTTPException) as refused:
-            deps.get_identity(token="hub-token")
+            auth.get_identity(token="hub-token")
         self.assertEqual(refused.exception.status_code, 502)
 
     def test_what_went_wrong_at_the_hub_is_answered_as_what_it_is(self):
@@ -534,18 +536,19 @@ class TestIdentity(unittest.TestCase):
                  (requests.ConnectionError(), 503)]
         for answer, status_code in cases:
             with self.subTest(answer=answer), \
-                    mock.patch.object(deps.session, "get", side_effect=[answer]):
+                    mock.patch.object(auth.session, "get", side_effect=[answer]):
                 with self.assertRaises(HTTPException) as refused:
-                    deps.get_identity(token="hub-token")
+                    auth.get_identity(token="hub-token")
                 self.assertEqual(refused.exception.status_code, status_code)
 
     def test_switching_authentication_takes_effect_without_a_restart(self):
         """
-        Which requests are refused used to be decided once, on import: an app started without authentication read no
-        token after it was switched on, and one started with it refused every request after it was switched off.
+        Which requests are refused is decided per request, not once on import: an app started without authentication
+        reads tokens once it is switched on, and one started with it lets requests through once it is switched off.
         """
         app = FastAPI()
         app.include_router(api_router, prefix="/api/v1")
+        app.state.pipeline = Pipeline()
         client = TestClient(app, base_url="https://testserver")
 
         os.environ["API_AUTHENTICATION"] = "0"
@@ -571,10 +574,11 @@ class TestEnforcement(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.app = FastAPI()
         self.app.include_router(api_router, prefix="/api/v1")
+        self.app.state.pipeline = Pipeline()
         self.client = TestClient(self.app, base_url="https://testserver")
 
     def _as(self, caller):
-        self.app.dependency_overrides[deps.get_identity] = lambda: caller
+        self.app.dependency_overrides[auth.get_identity] = lambda: caller
 
     def test_a_caller_without_the_permission_is_refused_before_the_route_runs(self):
         self._as(identity(*VIEWER))
@@ -645,7 +649,7 @@ class TestHubProxy(unittest.TestCase):
 
     def test_a_caller_with_a_hub_account_acts_with_its_own_token(self):
         """
-        It used to go with this app's token, whoever asked - and could do whatever that token may.
+        Not with this app's token, whoever asks - which could do whatever that token may.
         """
         self._proxy(identity(*VIEWER), "POST", "task")
         self.assertEqual(self._sent_with(), "Bearer " + HUB_TOKEN)
@@ -657,7 +661,7 @@ class TestHubProxy(unittest.TestCase):
 
     def test_the_hubs_refusal_reaches_the_caller_as_it_is(self):
         """
-        It names what the caller lacks. It used to become `403 Client Error: Forbidden for url: ...` instead.
+        It names what the caller lacks, rather than `403 Client Error: Forbidden for url: ...`.
         """
         refusal = b'{"detail":"Not enough permissions: task:create is required."}'
         self.forward.return_value = FakeResponse(status_code=403, raw=refusal)

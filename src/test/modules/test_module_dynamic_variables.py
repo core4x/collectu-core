@@ -24,10 +24,11 @@ class TestDynamicVariables(GlobalStateTestCase):
         super().setUp()
         os.environ["COLLECTU_TEST_PORT"] = "4840"
         self.module = _Module(SimpleNamespace(id="module", module_name="processors.test.module_1", active=True))
+        self.put("module", self.module)
         source = models.Data(measurement="pressure", fields={"value": 7, "zero": 0, "nodes": "[1, 2]"},
                              tags={"site": "Stuttgart"})
-        data_layer.module_data["source"] = SimpleNamespace(last_data=source)
-        data_layer.module_data["silent"] = SimpleNamespace(last_data=None)
+        self.put("source", SimpleNamespace(last_data=source))
+        self.put("silent", SimpleNamespace(last_data=None))
 
     def _dyn(self, value, data_type=None):
         return self.module._dyn(value, data_type)

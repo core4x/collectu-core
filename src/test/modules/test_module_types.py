@@ -1,7 +1,8 @@
 """
 What each type of module does with a data object: a tag module enriches it, a processor transforms it and an output
 module stores it - each only once it is ready, and counting what happened in its metrics. And what all of them have
-in common: waiting for readiness, stopping their link workers, and installing their third-party requirements.
+in common: waiting for readiness, cleaning up their inbox when stopped, and installing their third-party
+requirements.
 """
 import asyncio
 import concurrent.futures
@@ -18,22 +19,21 @@ import data_layer
 import models
 import modules.base.base
 import utils.plugin_interface
-from metrics import metrics_registry, data_context_map, _DataContext
+from metrics import Flow, current_flow, metrics_registry
 from modules.base.base import AbstractModule
 from modules.base.inputs.base import AbstractInputModule, AbstractTagModule, AbstractVariableModule
 from modules.base.outputs.base import AbstractOutputModule
 from modules.base.processors.base import AbstractProcessorModule
-from test.helpers import TIMEOUT, Buffer, GlobalStateTestCase, Inbox, wait_for
+from test.helpers import TIMEOUT, Buffer, GlobalStateTestCase, Received, wait_for
 
 
 def _data(value=1, measurement: str = "test", **tags) -> models.Data:
     return models.Data(measurement=measurement, fields={"value": value}, tags=dict(tags))
 
 
-def _context(source_id: str = "source") -> _DataContext:
-    """A data object's context, as the module forwarding it sets it."""
-    now = time.monotonic()
-    return _DataContext(pipeline_ts=now, source_id=source_id, link_ts=now, visited=frozenset({source_id}))
+def _flow(source_id: str = "source") -> Flow:
+    """The flow of a data object, as the module passing it on hands it on."""
+    return Flow(source_id=source_id, started=time.monotonic(), visited=frozenset({source_id}))
 
 
 def _totals(module_id: str) -> dict[str, int]:
@@ -42,6 +42,13 @@ def _totals(module_id: str) -> dict[str, int]:
             "processed": snapshot["throughput"]["processed_total"],
             "errors": snapshot["errors"]["error_total"],
             "drops": snapshot["errors"]["drop_total"]}
+
+
+def _handled(module_id: str, count: int = 1) -> bool:
+    """
+    :returns: True once the module processed the given number of data objects, or failed on them.
+    """
+    return wait_for(lambda: _totals(module_id)["processed"] + _totals(module_id)["errors"] >= count)
 
 
 class _Tag(AbstractTagModule):
@@ -64,42 +71,46 @@ class TestTagModule(GlobalStateTestCase):
         tag = cls(models.TagModule(id="tag", module_name="inputs.test.client_1.tag", **parameters))
         tag.started.set()
         self.addCleanup(tag._release_event_loop)
+        self.addCleanup(_deactivate, tag)
         patcher = mock.patch.object(tag, "_call_links")
         self.forwarded = patcher.start()
         self.addCleanup(patcher.stop)
         return tag
 
+    def _tagged(self, data: models.Data, cls=_Tag, **parameters) -> models.Data:
+        """
+        :returns: The data object, once a tag module made of the given parameters processed it.
+        """
+        self._tag(cls, **parameters).run(data)
+        self.assertTrue(_handled("tag"))
+        return data
+
     def test_the_values_are_added_to_the_fields(self):
-        data = _data(1, unit="bar")
-        self._tag().run(data)
+        data = self._tagged(_data(1, unit="bar"))
         self.assertEqual((data.fields, data.tags), ({"value": 1, "site": "Stuttgart"}, {"unit": "bar"}))
         self.forwarded.assert_called_once_with(data)
 
     def test_the_values_are_added_to_the_tags(self):
-        data = _data(1, unit="bar")
-        self._tag(is_tag=True, is_field=False).run(data)
+        data = self._tagged(_data(1, unit="bar"), is_tag=True, is_field=False)
         self.assertEqual((data.fields, data.tags), ({"value": 1}, {"unit": "bar", "site": "Stuttgart"}))
 
     def test_the_values_are_added_to_both(self):
-        data = _data(1)
-        self._tag(is_tag=True, is_field=True).run(data)
+        data = self._tagged(_data(1), is_tag=True, is_field=True)
         self.assertEqual((data.fields, data.tags), ({"value": 1, "site": "Stuttgart"}, {"site": "Stuttgart"}))
 
     def test_the_existing_fields_are_replaced_if_asked(self):
-        data = _data(1, unit="bar")
-        self._tag(replace_existing=True).run(data)
+        data = self._tagged(_data(1, unit="bar"), replace_existing=True)
         self.assertEqual((data.fields, data.tags), ({"site": "Stuttgart"}, {"unit": "bar"}))
 
     def test_the_existing_tags_are_replaced_if_asked(self):
-        data = _data(1, unit="bar")
-        self._tag(replace_existing=True, is_tag=True, is_field=False).run(data)
+        data = self._tagged(_data(1, unit="bar"), replace_existing=True, is_tag=True, is_field=False)
         self.assertEqual((data.fields, data.tags), ({"value": 1}, {"site": "Stuttgart"}))
 
     def test_the_data_object_is_available_while_the_module_runs(self):
         tag, data = self._tag(), _data(1)
         tag.run(data)
+        self.assertTrue(_handled("tag"))
         self.assertEqual(tag.seen, [data])
-        self.assertIsNone(tag.current_input_data)
 
     def test_an_async_run_is_awaited(self):
         class AsyncTag(_Tag):
@@ -107,13 +118,13 @@ class TestTagModule(GlobalStateTestCase):
                 await asyncio.sleep(0)
                 return {"site": "Berlin"}
 
-        data = _data(1)
-        self._tag(AsyncTag).run(data)
+        data = self._tagged(_data(1), AsyncTag)
         self.assertEqual(data.fields["site"], "Berlin")
 
     def test_an_inactive_module_does_nothing(self):
         tag = self._tag(active=False)
         tag.run(_data(1))
+        self.assertEqual(len(tag.inbox), 0)
         self.assertEqual(tag.seen, [])
         self.forwarded.assert_not_called()
 
@@ -125,15 +136,16 @@ class TestTagModule(GlobalStateTestCase):
         tag = self._tag(Failing)
         with self.assertLogs(tag.logger, level="ERROR"):
             tag.run(_data(1))
+            self.assertTrue(_handled("tag"))
         self.forwarded.assert_not_called()
         self.assertEqual(_totals("tag"), {"received": 1, "processed": 0, "errors": 1, "drops": 0})
 
     def test_what_was_received_and_processed_is_counted(self):
-        tag, data = self._tag(), _data(1)
-        data_context_map.set(data, _context())
-        tag.run(data)
+        tag = self._tag()
+        tag.run(_data(1), flow=_flow())
+        self.assertTrue(_handled("tag"))
         self.assertEqual(_totals("tag"), {"received": 1, "processed": 1, "errors": 0, "drops": 0})
-        self.assertEqual(metrics_registry.get("tag").snapshot()["link_queue_wait_ms"]["sample_count"], 1)
+        self.assertEqual(metrics_registry.get("tag").snapshot()["queue_wait_ms"]["sample_count"], 1)
 
 
 class _Processor(AbstractProcessorModule):
@@ -142,12 +154,12 @@ class _Processor(AbstractProcessorModule):
 
     def __init__(self, configuration, thread_safe: bool = False):
         super().__init__(configuration=configuration, thread_safe=thread_safe)
-        self.inbox = Inbox()
+        self.received = Received()
         self.threads: set[int] = set()
 
     def _run(self, data: models.Data) -> models.Data:
         self.threads.add(threading.get_ident())
-        self.inbox.append(data.fields["value"])
+        self.received.append(data.fields["value"])
         data.fields["value"] += 1
         return data
 
@@ -161,6 +173,7 @@ class TestProcessorModule(GlobalStateTestCase):
         processor = cls(models.ProcessorModule(id="processor", module_name="processors.test.module_1"), **kwargs)
         processor.started.set()
         self.addCleanup(processor._release_event_loop)
+        self.addCleanup(_deactivate, processor)
         patcher = mock.patch.object(processor, "_call_links")
         self.forwarded = patcher.start()
         self.addCleanup(patcher.stop)
@@ -169,21 +182,63 @@ class TestProcessorModule(GlobalStateTestCase):
     def test_the_transformed_data_is_forwarded(self):
         data = _data(1)
         self._processor().run(data)
+        self.assertTrue(_handled("processor"))
         self.forwarded.assert_called_once_with(data)
         self.assertEqual(data.fields["value"], 2)
         self.assertEqual(_totals("processor"), {"received": 1, "processed": 1, "errors": 0, "drops": 0})
 
-    def test_a_new_data_object_continues_the_flow_of_the_old_one(self):
+    def test_what_is_forwarded_carries_on_the_flow_of_the_data_object(self):
         class Replacing(_Processor):
             def _run(self, data: models.Data) -> models.Data:
                 return models.Data(measurement="replaced", fields={"value": 0})
 
-        data, context = _data(1), _context()
-        data_context_map.set(data, context)
-        self._processor(Replacing).run(data)
+        flow = _flow()
+        processor = self._processor(Replacing)
+        flows = []
+        self.forwarded.side_effect = lambda data: flows.append(current_flow.get())
+        processor.run(_data(1), flow=flow)
+        self.assertTrue(_handled("processor"))
         (replacement,) = self.forwarded.call_args.args
         self.assertEqual(replacement.measurement, "replaced")
-        self.assertIs(data_context_map.get(replacement), context)
+        self.assertEqual(flows, [flow])
+
+    def test_an_async_run_sees_the_flow_of_its_data_object(self):
+        flows = []
+
+        class AsyncProcessor(_Processor):
+            async def _run(self, data: models.Data) -> models.Data:
+                await asyncio.sleep(0)
+                flows.append(current_flow.get())
+                return data
+
+        flow = _flow()
+        self._processor(AsyncProcessor).run(_data(1), flow=flow)
+        self.assertTrue(_handled("processor"))
+        self.assertEqual(flows, [flow])
+
+    def test_the_sender_of_the_data_object_is_known_while_it_is_processed(self):
+        senders = []
+
+        class Recording(_Processor):
+            def _run(self, data: models.Data) -> models.Data:
+                senders.append(self.current_sender)
+                return data
+
+        class AsyncRecording(_Processor):
+            async def _run(self, data: models.Data) -> models.Data:
+                await asyncio.sleep(0)
+                senders.append(self.current_sender)
+                return data
+
+        for cls in (Recording, AsyncRecording):
+            with self.subTest(cls.__name__):
+                senders.clear()
+                processor = self._processor(cls)
+                processor.run(_data(1), sender="first")
+                processor.run(_data(2))
+                self.assertTrue(wait_for(lambda: len(senders) == 2))
+                self.assertEqual(senders, ["first", None])
+                self.assertIsNone(processor.current_sender, "The sender is only known while processing.")
 
     def _assert_returning_none_drops_the_data_object(self, thread_safe: bool):
         class Dropping(_Processor):
@@ -191,10 +246,9 @@ class TestProcessorModule(GlobalStateTestCase):
                 return None
 
         processor = self._processor(Dropping, thread_safe=thread_safe)
-        self.addCleanup(_deactivate, processor)
         with self.assertNoLogs(processor.logger, level="ERROR"):
             processor.run(_data(1))
-            self.assertTrue(wait_for(lambda: _totals("processor")["processed"] == 1))
+            self.assertTrue(_handled("processor"))
         self.forwarded.assert_not_called()
         self.assertEqual(_totals("processor"), {"received": 1, "processed": 1, "errors": 0, "drops": 0})
 
@@ -209,7 +263,7 @@ class TestProcessorModule(GlobalStateTestCase):
         with self.assertLogs(processor.logger, level="ERROR") as logs:
             processor.run(_data("1"))
         self.assertIn("Invalid field input data", logs.output[0])
-        self.assertEqual(processor.inbox.items, [])
+        self.assertEqual(len(processor.inbox), 0)
         self.assertEqual(_totals("processor")["errors"], 1)
 
     def test_data_not_meeting_the_tag_requirements_is_not_processed(self):
@@ -217,13 +271,13 @@ class TestProcessorModule(GlobalStateTestCase):
         with self.assertLogs(processor.logger, level="ERROR") as logs:
             processor.run(_data(1, unit="bar"))
         self.assertIn("Invalid tag input data", logs.output[0])
-        self.assertEqual(processor.inbox.items, [])
+        self.assertEqual(len(processor.inbox), 0)
 
     def test_data_without_a_measurement_is_not_processed(self):
         processor = self._processor()
         processor.run(_data(1, measurement=""))
-        self.assertEqual(processor.inbox.items, [])
-        self.forwarded.assert_not_called()
+        self.assertEqual(len(processor.inbox), 0)
+        self.assertEqual(processor._consumers, {}, "A thread was started for nothing.")
 
     def test_an_async_run_is_awaited(self):
         class AsyncProcessor(_Processor):
@@ -234,13 +288,14 @@ class TestProcessorModule(GlobalStateTestCase):
 
         data = _data(2)
         self._processor(AsyncProcessor).run(data)
+        self.assertTrue(_handled("processor"))
         self.assertEqual(data.fields["value"], 20)
 
     def test_an_inactive_module_does_nothing(self):
         processor = self._processor()
         processor.active = False
         processor.run(_data(1))
-        self.assertEqual(processor.inbox.items, [])
+        self.assertEqual(len(processor.inbox), 0)
         self.assertIsNone(metrics_registry.get("processor").snapshot()["processing_time_ms"]["mean"])
 
     def test_an_error_is_logged_and_counted(self):
@@ -251,20 +306,26 @@ class TestProcessorModule(GlobalStateTestCase):
         processor = self._processor(Failing)
         with self.assertLogs(processor.logger, level="ERROR"):
             processor.run(_data(1))
+            self.assertTrue(_handled("processor"))
         self.forwarded.assert_not_called()
         self.assertEqual(_totals("processor")["errors"], 1)
 
-    def test_a_thread_safe_processor_works_off_its_queue_in_order_on_one_thread(self):
+    def test_the_data_is_processed_on_a_thread_of_the_module(self):
+        processor = self._processor()
+        processor.run(_data(1))
+        self.assertTrue(processor.received.wait_for(1))
+        self.assertNotIn(threading.get_ident(), processor.threads, "_run was called on the calling thread.")
+
+    def test_a_thread_safe_processor_works_off_its_inbox_in_order_on_one_thread(self):
         processor = self._processor(thread_safe=True)
-        self.addCleanup(_deactivate, processor)
+        processor.configuration.worker_count = 3
 
         for value in range(20):
             processor.run(_data(value))
 
-        self.assertTrue(processor.inbox.wait_for(20))
-        self.assertEqual(processor.inbox.items, list(range(20)))
+        self.assertTrue(processor.received.wait_for(20))
+        self.assertEqual(processor.received.items, list(range(20)))
         self.assertEqual(len(processor.threads), 1)
-        self.assertNotIn(threading.get_ident(), processor.threads, "_run was called on the calling thread.")
         self.assertTrue(wait_for(lambda: self.forwarded.call_count == 20))
 
     def test_a_thread_safe_processor_resolves_local_variables_against_the_data_object_it_processes(self):
@@ -277,28 +338,29 @@ class TestProcessorModule(GlobalStateTestCase):
             def _run(self, data: models.Data) -> models.Data:
                 self.running.set()
                 self.proceed.wait(TIMEOUT)
-                self.inbox.append(self._dyn("${local.value}"))
+                self.received.append(self._dyn("${local.value}"))
                 return data
 
         processor = self._processor(Resolving, thread_safe=True)
-        self.addCleanup(_deactivate, processor)
 
         processor.run(_data(1))
         self.assertTrue(processor.running.wait(TIMEOUT))
-        # Arrives while _run is still busy with the first data object, so it waits in the queue.
+        # Arrives while _run is still busy with the first data object, so it waits in the inbox.
         processor.run(_data(2))
         processor.proceed.set()
 
-        self.assertTrue(processor.inbox.wait_for(2))
-        self.assertEqual(processor.inbox.items, [1, 2], "A queued data object was resolved instead.")
+        self.assertTrue(processor.received.wait_for(2))
+        self.assertEqual(processor.received.items, [1, 2], "A waiting data object was resolved instead.")
 
 
 def _deactivate(module):
     """
-    Lets the queue worker of a module leave, which is no daemon thread. It notices within a second and is not waited
-    for: it touches nothing a later test uses.
+    Lets the threads working off the inbox of a module leave. They notice at once and are not waited for: they touch
+    nothing a later test uses.
     """
     module.active = False
+    if module.inbox is not None:
+        module.inbox.wake()
 
 
 class _Output(AbstractOutputModule):
@@ -306,13 +368,13 @@ class _Output(AbstractOutputModule):
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
-        self.inbox = Inbox()
+        self.received = Received()
         self.failing: set = set()
 
     def _run(self, data: models.Data):
         if data.fields["value"] in self.failing:
             raise ConnectionError("The database is not reachable.")
-        self.inbox.append(data.fields["value"])
+        self.received.append(data.fields["value"])
 
 
 class _AsyncBuffer(Buffer):
@@ -338,13 +400,13 @@ class _AsyncBuffer(Buffer):
 
 class TestOutputModule(GlobalStateTestCase):
     """
-    An output module queues the data objects meeting its requirements and stores them on a thread of its own. What
-    can not be stored is handed to the buffer module, if the output module is buffered and there is one.
+    An output module takes the data objects meeting its requirements into its inbox and stores them on a thread of its
+    own. What can not be stored is handed to the buffer module, if the output module is buffered and there is one.
     """
 
     def _output(self, ready: bool = True, cls: type[_Output] = _Output, buffered: bool = True) -> _Output:
         output = cls(models.OutputModule(id="output", module_name="outputs.test.collector_1", buffered=buffered))
-        data_layer.module_data["output"] = output
+        self.put("output", output)
         self.addCleanup(output._release_event_loop)
         self.addCleanup(_deactivate, output)
         if ready:
@@ -353,7 +415,8 @@ class TestOutputModule(GlobalStateTestCase):
 
     def _buffer(self, cls: type[Buffer] = Buffer) -> Buffer:
         buffer = cls(models.OutputModule(id="buffer", module_name="outputs.test.buffer_1", is_buffer=True))
-        data_layer.buffer_instance = buffer
+        self.put("buffer", buffer)
+        self.pipeline.buffer = buffer
         # An async buffer opens an event loop of its own, which is closed in the background.
         self.addCleanup(lambda: wait_for(lambda: not _event_loop_threads("buffer")))
         self.addCleanup(buffer._release_event_loop)
@@ -364,9 +427,9 @@ class TestOutputModule(GlobalStateTestCase):
         output = self._output(ready=False)
         output.run(_data(1))
 
-        self.assertFalse(output.inbox.wait_for(1, timeout=0.2), "Data was stored before the module was ready.")
+        self.assertFalse(output.received.wait_for(1, timeout=0.2), "Data was stored before the module was ready.")
         output.started.set()
-        self.assertTrue(output.inbox.wait_for(1))
+        self.assertTrue(output.received.wait_for(1))
         self.assertTrue(wait_for(lambda: _totals("output")["processed"] == 1))
 
     def test_the_last_data_is_kept_by_the_module(self):
@@ -376,45 +439,45 @@ class TestOutputModule(GlobalStateTestCase):
 
     def test_data_arriving_while_the_module_is_being_removed_is_still_stored(self):
         output, data = self._output(), _data(1)
-        del data_layer.module_data["output"]
+        del self.pipeline.modules["output"]
         output.run(data)
-        self.assertTrue(output.inbox.wait_for(1))
+        self.assertTrue(output.received.wait_for(1))
         self.assertIs(output.last_data, data)
 
     def test_an_async_run_is_awaited(self):
         class AsyncOutput(_Output):
             async def _run(self, data: models.Data):
                 await asyncio.sleep(0)
-                self.inbox.append(data.fields["value"] * 10)
+                self.received.append(data.fields["value"] * 10)
 
         output = AsyncOutput(models.OutputModule(id="output", module_name="outputs.test.collector_1"))
         self.addCleanup(output._release_event_loop)
         self.addCleanup(_deactivate, output)
         output.started.set()
         output.run(_data(1))
-        self.assertTrue(output.inbox.wait_for(1))
-        self.assertEqual(output.inbox.items, [10])
+        self.assertTrue(output.received.wait_for(1))
+        self.assertEqual(output.received.items, [10])
 
     def test_data_not_meeting_the_requirements_is_not_stored(self):
         output = self._output()
         with self.assertLogs(output.logger, level="ERROR") as logs:
             output.run(_data("1"))
         self.assertIn("Invalid field input data", logs.output[0])
-        self.assertTrue(output.queue.empty())
+        self.assertEqual(len(output.inbox), 0)
         self.assertEqual(_totals("output")["errors"], 1)
 
     def test_data_without_a_measurement_is_not_stored(self):
         output = self._output()
         output.run(_data(1, measurement=""))
-        self.assertTrue(output.queue.empty())
+        self.assertEqual(len(output.inbox), 0)
         self.assertEqual(_totals("output")["received"], 1)
 
     def test_an_inactive_module_does_nothing(self):
         output = self._output()
         output.active = False
         output.run(_data(1))
-        self.assertTrue(output.queue.empty())
-        self.assertIsNone(output._queue_worker._thread)
+        self.assertEqual(len(output.inbox), 0)
+        self.assertEqual(output._consumers, {})
 
     def test_a_data_object_which_fails_does_not_stop_the_others(self):
         output = self._output()
@@ -422,18 +485,26 @@ class TestOutputModule(GlobalStateTestCase):
         with self.assertLogs(output.logger, level="ERROR") as logs:
             for value in (1, 2, 3):
                 output.run(_data(value))
-            self.assertTrue(output.inbox.wait_for(2))
-        self.assertEqual(output.inbox.items, [1, 3])
+            self.assertTrue(output.received.wait_for(2))
+        self.assertEqual(output.received.items, [1, 3])
         self.assertIn("The database is not reachable.", logs.output[0])
         self.assertTrue(wait_for(lambda: _totals("output") == {"received": 3, "processed": 2, "errors": 1,
                                                                "drops": 0}))
 
     def test_the_flow_of_a_data_object_ends_at_the_output(self):
-        output, data = self._output(), _data(1)
-        data_context_map.set(data, _context("source"))
-        output.run(data)
+        output = self._output()
+        output.run(_data(1), flow=_flow("source"))
         self.assertTrue(wait_for(lambda: "source->output" in metrics_registry.snapshot()["flows"]))
-        self.assertEqual(metrics_registry.get("output").snapshot()["internal_queue_wait_ms"]["sample_count"], 1)
+        self.assertEqual(metrics_registry.get("output").snapshot()["queue_wait_ms"]["sample_count"], 1)
+
+    def test_an_output_stores_one_data_object_at_a_time(self):
+        output = self._output()
+        output.configuration.worker_count = 3
+        for value in range(20):
+            output.run(_data(value))
+        self.assertTrue(output.received.wait_for(20))
+        self.assertEqual(output.received.items, list(range(20)))
+        self.assertEqual(len({thread.ident for thread in output._consumers}), 1)
 
     def test_data_is_buffered_under_the_id_of_the_module(self):
         output, buffer = self._output(), self._buffer()
@@ -495,20 +566,20 @@ class TestOutputModule(GlobalStateTestCase):
 
         output.run(_data(3))
 
-        self.assertTrue(output.inbox.wait_for(3))
-        self.assertEqual(output.inbox.items, [1, 2, 3])
+        self.assertTrue(output.received.wait_for(3))
+        self.assertEqual(output.received.items, [1, 2, 3])
 
     def test_an_async_run_awaits_the_buffer(self):
         class AsyncOutput(_Output):
             async def _run(self, data: models.Data):
                 if not await self._buffer_async(data=data, invalid=True):
                     raise ConnectionError("Could not buffer the data.")
-                self.inbox.append(data.fields["value"])
+                self.received.append(data.fields["value"])
 
         buffer, output = self._buffer(_AsyncBuffer), self._output(cls=AsyncOutput)
         output.run(_data(1))
 
-        self.assertTrue(output.inbox.wait_for(1))
+        self.assertTrue(output.received.wait_for(1))
         self.assertEqual([data.fields["value"] for data in buffer.stored["output_bin"]], [1])
         self.assertEqual(buffer.threads, {"Loop_buffer"})
 
@@ -529,37 +600,63 @@ class TestOutputModule(GlobalStateTestCase):
 
         output.run(_data(3))
 
-        self.assertTrue(output.inbox.wait_for(3))
-        self.assertEqual(output.inbox.items, [1, 2, 3])
+        self.assertTrue(output.received.wait_for(3))
+        self.assertEqual(output.received.items, [1, 2, 3])
 
-    def test_data_is_buffered_when_the_queue_is_full(self):
+    def test_data_is_buffered_when_the_inbox_is_full(self):
         self.patch_config(STOP_LIMIT=2)
         output, buffer = self._output(), self._buffer()
 
-        # Without its queue worker, nothing works the queue off.
-        with mock.patch.object(output._queue_worker, "start"):
+        # Without its threads, nothing works the inbox off.
+        with mock.patch.object(output, "_start_consumers"):
             for value in (1, 2, 3):
                 output.run(_data(value))
 
         self.assertEqual([data.fields["value"] for data in buffer.stored["output_buffer"]], [3])
         self.assertEqual(_totals("output")["drops"], 0)
 
-    def test_data_is_dropped_when_the_queue_is_full_and_there_is_no_buffer(self):
+    def test_data_is_dropped_when_the_inbox_is_full_and_there_is_no_buffer(self):
         self.patch_config(STOP_LIMIT=2)
         output = self._output()
 
-        with mock.patch.object(output._queue_worker, "start"), self.assertLogs(output.logger, level="ERROR"):
+        with mock.patch.object(output, "_start_consumers"), self.assertLogs(output.logger, level="ERROR"):
             for value in (1, 2, 3, 4):
                 output.run(_data(value))
 
-        self.assertEqual(output.queue.qsize(), 2)
+        self.assertEqual(len(output.inbox), 2)
         self.assertEqual(_totals("output")["drops"], 2)
 
-    def test_data_is_dropped_when_the_queue_is_full_and_the_module_is_not_buffered(self):
+    def _left_waiting(self, output: _Output, values) -> None:
+        """Puts data objects into the inbox of the output and stops it before it could work them off."""
+        with mock.patch.object(output, "_start_consumers"):
+            for value in values:
+                output.run(_data(value))
+        output.active = False
+        output.stop()
+
+    def test_what_is_left_in_the_inbox_at_the_stop_is_dropped_even_by_a_buffered_output(self):
+        for buffered in (True, False):
+            with self.subTest(buffered=buffered):
+                metrics_registry.reset()
+                buffer, output = self._buffer(), self._output(buffered=buffered)
+                with self.assertLogs(output.logger, level="WARNING") as logs:
+                    self._left_waiting(output, (1, 2))
+                self.assertIn("Dropping 2 data object(s)", logs.output[0])
+                self.assertEqual(dict(buffer.stored), {})
+                self.assertEqual(_totals("output")["drops"], 2)
+
+    def test_an_output_can_replay_its_buffer_before_new_data_arrives(self):
+        output, buffer = self._output(), self._buffer()
+        buffer.stored["output_buffer"] = [_data(1), _data(2)]
+        output._start_consumers()
+        self.assertTrue(output.received.wait_for(2))
+        self.assertEqual(output.received.items, [1, 2])
+
+    def test_data_is_dropped_when_the_inbox_is_full_and_the_module_is_not_buffered(self):
         self.patch_config(STOP_LIMIT=2)
         buffer, output = self._buffer(), self._output(buffered=False)
 
-        with mock.patch.object(output._queue_worker, "start"), self.assertLogs(output.logger, level="ERROR"):
+        with mock.patch.object(output, "_start_consumers"), self.assertLogs(output.logger, level="ERROR"):
             for value in (1, 2, 3, 4):
                 output.run(_data(value))
 
@@ -575,7 +672,7 @@ class TestInputAndVariableModules(GlobalStateTestCase):
     def _modules(self):
         for cls, module_id in ((AbstractInputModule, "input"), (AbstractVariableModule, "variable")):
             module = cls(SimpleNamespace(id=module_id, module_name="inputs.test.client_1", active=True, links=[]))
-            data_layer.module_data[module_id] = module
+            self.put(module_id, module)
             yield module
 
     def test_what_is_forwarded_is_counted(self):
@@ -584,6 +681,19 @@ class TestInputAndVariableModules(GlobalStateTestCase):
                 module._call_links(_data(1))
                 self.assertEqual(_totals(module.configuration.id),
                                  {"received": 1, "processed": 1, "errors": 0, "drops": 0})
+
+    def test_what_is_forwarded_starts_a_flow_of_its_own(self):
+        for module in self._modules():
+            with self.subTest(module=type(module).__name__):
+                target = Received()
+                self.put("target", SimpleNamespace(active=True, run=lambda data, flow, sender: target.append(flow)))
+                module.configuration.links = ["target"]
+                token = current_flow.set(_flow("elsewhere"))
+                try:
+                    module._call_links(_data(1))
+                finally:
+                    current_flow.reset(token)
+                self.assertEqual(target.items[0].source_id, module.configuration.id)
 
     def test_an_error_while_forwarding_is_counted_and_raised(self):
         for module in self._modules():
@@ -684,64 +794,67 @@ class TestReadiness(GlobalStateTestCase):
 
 class TestStop(GlobalStateTestCase):
     """
-    The stop method of every module is wrapped, so the link workers of the module are stopped after it - whatever
-    the module's own stop method does.
+    The stop method of every module is wrapped, so the inbox of the module is cleaned up after it - whatever the
+    module's own stop method does: what is still waiting in it is dropped, and the threads working it off leave.
     """
 
-    def setUp(self):
-        super().setUp()
-        self.target = Inbox()
-        data_layer.module_data["target"] = SimpleNamespace(active=True, run=self.target.append)
-
-    def _start_forwarding(self, cls) -> AbstractModule:
-        module = cls(SimpleNamespace(id="source", module_name="inputs.test.source_1.variable", active=True,
-                                     links=["target"]))
-        data_layer.module_data["source"] = module
-        module._call_links(_data(1))
-        self.assertTrue(self.target.wait_for(1))
+    def _waiting(self, cls) -> AbstractModule:
+        """
+        :returns: A module of the given class, which is not ready, with two data objects waiting in its inbox.
+        """
+        module = cls(models.ProcessorModule(id="module", module_name="processors.test.module_1"))
+        self.put("module", module)
+        self.addCleanup(module._release_event_loop)
+        for value in (1, 2):
+            module.run(_data(value))
+        self.assertEqual(len(module.inbox), 2)
+        module.active = False
         return module
 
-    def _assert_workers_stopped(self, module: AbstractModule):
-        self.assertEqual(module._workers, {"target": []})
-        self.assertTrue(wait_for(lambda: not [thread for thread in threading.enumerate()
-                                              if thread.name.startswith("Link_source_to_")]))
+    def _assert_inbox_cleaned_up(self, module: AbstractModule):
+        self.assertEqual(len(module.inbox), 0)
+        self.assertEqual(_totals("module")["drops"], 2)
+        self.assertTrue(wait_for(lambda: not module._consumers), "The threads of the inbox did not leave.")
 
-    def test_the_link_workers_are_stopped_after_the_stop_of_the_module(self):
-        workers_during_stop = []
+    def test_the_inbox_is_cleaned_up_after_the_stop_of_the_module(self):
+        waiting_during_stop = []
 
-        class Stopping(AbstractModule):
+        class Stopping(_Processor):
             def stop(self):
-                workers_during_stop.append(len(self._workers["target"]))
+                waiting_during_stop.append(len(self.inbox))
 
-        module = self._start_forwarding(Stopping)
-        module.stop()
+        module = self._waiting(Stopping)
+        with self.assertLogs(module.logger, level="WARNING") as logs:
+            module.stop()
 
-        self.assertEqual(workers_during_stop, [1])
-        self._assert_workers_stopped(module)
+        self.assertEqual(waiting_during_stop, [2])
+        self.assertIn("Dropping 2 data object(s)", logs.output[0])
+        self._assert_inbox_cleaned_up(module)
 
-    def test_the_link_workers_are_stopped_even_if_the_stop_of_the_module_raises(self):
-        class Failing(AbstractModule):
+    def test_the_inbox_is_cleaned_up_even_if_the_stop_of_the_module_raises(self):
+        class Failing(_Processor):
             def stop(self):
                 raise ConnectionError("Already disconnected.")
 
-        module = self._start_forwarding(Failing)
-        with self.assertRaises(ConnectionError):
+        module = self._waiting(Failing)
+        with self.assertLogs(module.logger, level="WARNING"), self.assertRaises(ConnectionError):
             module.stop()
-        self._assert_workers_stopped(module)
+        self._assert_inbox_cleaned_up(module)
 
     def test_an_async_stop_is_awaited(self):
         stopped = []
 
-        class AsyncStopping(AbstractModule):
+        class AsyncStopping(_Processor):
             async def stop(self):
                 await asyncio.sleep(0)
                 stopped.append(True)
 
-        module = self._start_forwarding(AsyncStopping)
-        module.stop()
+        module = self._waiting(AsyncStopping)
+        with self.assertLogs(module.logger, level="WARNING"):
+            module.stop()
 
         self.assertEqual(stopped, [True])
-        self._assert_workers_stopped(module)
+        self._assert_inbox_cleaned_up(module)
 
     def test_an_async_stop_is_awaited_when_called_inside_a_running_event_loop(self):
         stopped = []
@@ -751,7 +864,8 @@ class TestStop(GlobalStateTestCase):
                 await asyncio.sleep(0)
                 stopped.append(threading.current_thread())
 
-        module = self._start_forwarding(AsyncStopping)
+        module = AsyncStopping(SimpleNamespace(id="source", module_name="inputs.test.source_1.variable", active=True))
+        self.put("source", module)
 
         async def caller():
             module.stop()
@@ -760,12 +874,17 @@ class TestStop(GlobalStateTestCase):
 
         self.assertEqual(len(stopped), 1)
         self.assertIsNot(stopped[0], threading.current_thread(), "The running event loop was not left alone.")
-        self._assert_workers_stopped(module)
 
-    def test_a_module_without_a_stop_of_its_own_stops_its_workers(self):
-        module = self._start_forwarding(_Module)
+    def test_a_module_without_a_stop_of_its_own_cleans_up_its_inbox(self):
+        module = self._waiting(_Processor)
+        with self.assertLogs(module.logger, level="WARNING"):
+            module.stop()
+        self._assert_inbox_cleaned_up(module)
+
+    def test_a_module_without_an_inbox_stops_as_well(self):
+        module = _module()
         module.stop()
-        self._assert_workers_stopped(module)
+        self.assertIsNone(module.inbox)
 
 
 def _in_the_background(call: Callable[[], Any]) -> concurrent.futures.Future:
@@ -983,7 +1102,7 @@ class TestEventLoop(GlobalStateTestCase):
         self._stop(module)
         self.assertTrue(wait_for(lambda: not _event_loop_threads("module")))
 
-        # As the queue worker of an output module does, which picked up one last data object meanwhile.
+        # As the inbox thread of an output module does, which picked up one last data object meanwhile.
         module.client = client
         self.assertEqual(module._invoke(module._run, "value"), 42)
 

@@ -1,16 +1,16 @@
 """
-The data layer holds all global data objects of the main process.
+The data layer holds the state of the app as a whole. The pipeline it runs, with its modules, is a `pipeline.Pipeline`
+of its own, which is handed to whoever needs it.
 """
-from typing import Any, Deque, Optional, TYPE_CHECKING
+from typing import Any, Deque, TYPE_CHECKING
 import collections
 import datetime
 
 # Internal imports.
 import config
+from changes import Changes
 if TYPE_CHECKING:
     import models
-    from configuration import Configuration
-    from modules.base.base import AbstractModule
 
 
 version: str = "unknown"
@@ -27,20 +27,6 @@ However, some environment variables are only loaded during start-up. So, better 
 registered_modules: dict[str, Any] = {}
 """All available modules with the module name as key."""
 
-configuration: Optional["Configuration"] = None
-"""The configuration class."""
-
-module_data: dict[str, "AbstractModule"] = {}
-"""The modules of the running configuration, with the module id as key. Each holds its own state: its configuration,
-`last_data`, `latest_log` and `start_error`."""
-
-buffer_instance = None
-"""The instantiated buffer output module."""
-
-dashboard_modules: list[Any] = []
-"""The modules showing a card on a dashboard: listed by the Core for a module whose class declares a `card`, and by
-older and custom modules themselves."""
-
 mothership_data: dict[str, "models.MothershipData"] = {}
 """The received mothership data with the app_id as key."""
 
@@ -49,6 +35,9 @@ mothership_tasks: dict[str, list[dict[str, str | list]]] = {}
 
 latest_logs: Deque["models.Data"] = collections.deque(maxlen=config.NUMBER_OF_BUFFERED_LOGS)
 """Deque containing the latest (maxlen) captured logs."""
+
+latest_logs_changes: Changes = Changes()
+"""Counts the logs added to latest_logs, and wakes whoever waits for the next one."""
 
 last_mothership_sending_error_log: dict[str, datetime.datetime] = {}
 """A dictionary with the receiving address as key and the timestamp as value of the last error logging 

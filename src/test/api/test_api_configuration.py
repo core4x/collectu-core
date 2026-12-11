@@ -18,7 +18,7 @@ from test.helpers import AppTestCase, Client, Collector, module_config, wait_for
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 try:
-    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "deps.py")):
+    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "auth.py")):
         raise ImportError("The interface submodule is not checked out.")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -45,9 +45,10 @@ class ApiTestCase(AppTestCase):
     def setUp(self):
         super().setUp()
         os.environ["API_AUTHENTICATION"] = "0"
-        self.configuration = self.create_configuration()
+        self.create_pipeline()
         app = FastAPI()
         app.include_router(api_router, prefix="/api/v1")
+        app.state.pipeline = self.pipeline
         self.client = TestClient(app, base_url="https://testserver")
 
 
@@ -61,7 +62,7 @@ class TestValidate(ApiTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"valid": True, "errors": [], "downloads": []})
-        self.assertEqual(data_layer.module_data, {})
+        self.assertEqual(self.pipeline.modules, {})
 
     def test_a_module_in_another_version_is_reported_instead_of_downloaded(self):
         os.environ["AUTO_DOWNLOAD"] = "1"
@@ -125,10 +126,10 @@ class TestStart(ApiTestCase):
                 raise ConnectionError("Connection refused.")
 
         data_layer.registered_modules["inputs.test.client_1"] = Refused
-        with self.assertLogs("collectu.configuration", level="ERROR"):
+        with self.assertLogs("collectu.pipeline", level="ERROR"):
             response = self.client.post("/api/v1/configuration/start", params={"wait_seconds": 0.2},
                                         json={"configuration": [module_config("client", "inputs.test.client_1")]})
-            self.configuration.stop()
+            self.pipeline.stop()
 
         self.assertEqual(response.json()["modules"], [
             {"id": "client", "module_name": "inputs.test.client_1", "version": 1,
@@ -149,7 +150,7 @@ class TestStart(ApiTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual([module["id"] for module in response.json()["modules"]], ["collector"])
-        self.assertTrue(wait_for(lambda: "collector" in data_layer.module_data))
+        self.assertTrue(wait_for(lambda: "collector" in self.pipeline.modules))
 
 
 class TestLogs(ApiTestCase):

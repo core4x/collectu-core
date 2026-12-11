@@ -61,14 +61,14 @@ class TestDefaults(unittest.TestCase):
 
     def test_the_defaults_of_each_module_type(self):
         processor = models.ProcessorModule(id="processor", module_name="processors.test.module_1")
-        self.assertEqual((processor.links, processor.forward_latest_data_only, processor.worker_count_per_link),
-                         ([], False, 1))
+        self.assertEqual((processor.links, processor.latest_data_only, processor.worker_count), ([], False, 1))
         tag = models.TagModule(id="tag", module_name="inputs.test.client_1.tag")
-        self.assertEqual((tag.is_tag, tag.is_field, tag.replace_existing, tag.links), (False, True, False, []))
+        self.assertEqual((tag.is_tag, tag.is_field, tag.replace_existing, tag.links, tag.latest_data_only,
+                          tag.worker_count), (False, True, False, [], False, 1))
         variable = models.VariableModule(id="variable", module_name="inputs.test.client_1.variable")
         self.assertEqual((variable.measurement, variable.links), ("test", []))
         output = models.OutputModule(id="output", module_name="outputs.test.collector_1")
-        self.assertEqual((output.buffered, output.is_buffer), (False, False))
+        self.assertEqual((output.buffered, output.is_buffer, output.latest_data_only), (False, False, False))
 
     def test_input_and_output_modules_have_no_links(self):
         """

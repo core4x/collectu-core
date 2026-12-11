@@ -6,7 +6,7 @@ import logging.handlers
 import socket
 import sys
 import unittest
-from types import SimpleNamespace
+
 from unittest import mock
 
 # Internal imports.
@@ -45,6 +45,13 @@ class TestLoggingTrigger(GlobalStateTestCase):
         self.assertEqual(log.tags, {"level": "ERROR", "hostname": socket.gethostname(), "name": "collector",
                                     "module": "outputs.test.collector_1"})
 
+    def test_a_kept_record_is_announced_to_whoever_waits_for_it(self):
+        version = data_layer.latest_logs_changes.version
+
+        self.trigger.emit(_record())
+
+        self.assertGreater(data_layer.latest_logs_changes.version, version)
+
     def test_the_arguments_of_a_record_are_filled_in(self):
         """
         Third party loggers pass the arguments of a message separately, so the template alone reads
@@ -57,10 +64,14 @@ class TestLoggingTrigger(GlobalStateTestCase):
         self.trigger.emit(_record(message="%s and %s", args=("one",)))
         self.assertEqual(data_layer.latest_logs[-1].fields["message"], "%s and %s")
 
-    def test_the_record_is_the_latest_log_of_its_module(self):
-        data_layer.module_data["collector"] = SimpleNamespace(latest_log=None)
+    def test_the_record_is_the_last_log_of_its_module(self):
         self.trigger.emit(_record())
-        self.assertIs(data_layer.module_data["collector"].latest_log, data_layer.latest_logs[-1])
+        self.assertIs(utils.logging.last_log_of("collector"), data_layer.latest_logs[-1])
+
+    def test_a_forgotten_module_has_no_last_log(self):
+        self.trigger.emit(_record())
+        utils.logging.forget("collector")
+        self.assertIsNone(utils.logging.last_log_of("collector"))
 
     def test_only_records_of_the_given_levels_are_kept(self):
         self.trigger.emit(_record(level=logging.DEBUG))

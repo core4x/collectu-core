@@ -1,368 +1,274 @@
 """
 Per-module and pipeline-level performance metrics.
 
-Timestamps and flow metadata for in-flight data objects are stored out-of-band
-in `data_context_map`, keyed by object identity. The data object itself is
-never touched, so `data.__dict__` and any serialization path remain completely clean.
-
 Per-module runtime metrics
 ---------------------------
 Each module instance owns a `ModuleMetrics` object, obtained once via
 `metrics_registry.register()`, which tracks:
 
-* throughput      - rolling received/processed event rates (`_SlidingWindow`)
-                     at 1s/10s/60s windows, plus lifetime totals.
-* processing time - wall-clock duration of each `_run()` call, held in a
-                     fixed-size circular buffer (`_CircularStats`) with mean/percentile support.
-* queue waits     - see "Two queue wait times" below.
-* queue depth     - live size of the module's own internal queue, if any.
-* errors / drops  - simple monotonic counters (`_AtomicInt`).
+* throughput      - received and processed data objects per second over the last
+                     1, 10 and 60 full seconds, plus lifetime totals.
+* processing time - wall-clock duration of each `_run()` call: mean and maximum
+                     over the last minute.
+* queue wait      - how long a data object waited in the inbox of the module,
+                     from `run()` putting it there to a thread of the module taking it out.
+* queue depth     - live number of data objects in the inbox of the module, if it has one.
+* errors / drops  - lifetime counters.
 
-Two queue wait times
----------------------
-link_wait     Time between `_call_links()` submitting data to the
-              ModuleWorker queue and the downstream module's `run()`
-              being invoked. Reflects inter-module backpressure.
-
-internal_wait Time between `run()` putting data into the module's own
-              internal queue and `_process_queue()` consuming it.
-              Relevant for output modules and thread-safe processor modules.
+Rates and durations are kept in rings of one bucket per second (`_Counter`, `_Durations`):
+recording adds to the bucket of the current second, so it costs the same at any rate and
+the memory never grows. The price is a resolution of one second - the 1 s rate is the
+last full second. One lock per module guards all of its counters.
 
 Per-flow end-to-end latency
 -----------------------------
-The first time `_call_links()` forwards a data object, it records the
-originating module's ID as the *flow key* in that object's `_DataContext`.
-Each subsequent deep-copy carries the key forward (`_DataContextMap.propagate`),
-along with the set of module ids already `visited`, so a module can check
-`_DataContext.remaining()` to see whether forwarding from it would make any
-further progress (versus hitting a sink or a closed loop). Ending modules
-record the elapsed time under the flow key via
-`metrics_registry.record_end_to_end()`, so `metrics_registry.snapshot()
-["flows"]` gives one latency histogram per independent data flow through
-the pipeline.
+A data object travels with its `Flow`: the module it came from first, when it
+left that module, and the modules it passed since. Input and variable modules
+start a flow with every data object they pass on; every other module hands on
+the flow of the data object it works on, which the thread working on it finds
+in `current_flow`. A module ending a flow - an output module, or one whose
+links all lead back into modules the flow passed already - records the elapsed
+time via `metrics_registry.record_end_to_end()`, so
+`metrics_registry.snapshot()["flows"]` gives the latency of every source and
+end of a flow through the pipeline.
 
 Registry and snapshotting
 ---------------------------
 `MetricsRegistry` is a thread-safe, process-wide singleton
 (`metrics_registry`) owning every `ModuleMetrics` instance plus the
-per-flow latency trackers. `metrics_registry.snapshot()` returns a fully
+per-flow latencies. `metrics_registry.snapshot()` returns a fully
 JSON-serializable dict:
 
     {
       "modules": [ <ModuleMetrics.snapshot()>, ... ],
       "flows": {
-        "<source_module_id>": {
-          "end_to_end_latency_ms": {
-            "p50": ..., "p95": ..., "p99": ..., "mean": ..., "sample_count": ...
-          }
+        "<source_module_id>-><end_module_id>": {
+          "end_to_end_latency_ms": {"mean": ..., "max": ..., "sample_count": ...}
         },
         ...
       }
     }
 
-All latency figures are reported in milliseconds; internal storage is in
-seconds. Percentiles use nearest-rank over the current buffer contents and
-return `None` once no samples have been recorded yet, so downstream
-consumers don't need to special-case an empty pipeline.
+All durations are reported in milliseconds; internal storage is in
+seconds. Mean and maximum are `None` while nothing was recorded in the last
+minute, so downstream consumers don't need to special-case an idle pipeline.
 """
-import queue as _queue_module
+import contextvars
+import dataclasses
 import statistics
 import threading
 import time
-import weakref
-from typing import Dict, Optional
-import collections
+from typing import Dict, Optional, Sized
 
 
-class _DataContext:
+WINDOW_SECONDS: int = 60
+"""How far back the rates and durations reach, in seconds."""
+
+
+def _current_second() -> int:
     """
-    External data-object timestamp context.
+    The second of the monotonic clock which is running now.
 
-    Timestamps and flow metadata for one in-flight data object.
-    Stored in `data_context_map` - never on the data object itself.
+    :returns: The whole seconds of time.monotonic.
     """
-    __slots__ = ('pipeline_ts', 'source_id', 'link_ts', 'internal_ts', 'visited')
-
-    def __init__(self,
-                 pipeline_ts: float,
-                 source_id: str,
-                 link_ts: float,
-                 visited: frozenset[str] = frozenset(),
-                 ) -> None:
-        """
-        :param pipeline_ts: Monotonic time at which the data left its source module.
-        :param source_id: Originating module's `configuration.id`; doubles as the flow key.
-        :param link_ts: Monotonic time at which the data entered the current link queue.
-        :param visited: Module ids already traversed by this flow. Defaults to empty.
-        """
-        self.pipeline_ts: float = pipeline_ts
-        """When data left its source module."""
-        self.source_id: str = source_id
-        """Originating module_id → flow key."""
-        self.link_ts: float = link_ts
-        """When data entered the link queue."""
-        self.internal_ts: Optional[float] = None
-        """When data entered the internal queue."""
-        self.visited: frozenset[str] = visited
-        """Module ids already traversed by this flow."""
-
-    def remaining(self, links: set[str]) -> set[str]:
-        """
-        Returns the subset of *links* not yet visited by this data object.
-
-        Empty result means forwarding from here produces no new progress -
-        either because *links* is empty (a true sink) or because every link
-        points back into a module already seen (a closed loop). Both cases
-        mean "this is the end of the flow" for measurement purposes.
-
-        :param links: The links.
-        :returns: The remaining links.
-        """
-        return links - self.visited
+    return int(time.monotonic())
 
 
-class _DataContextMap:
+def _ms(value: Optional[float]) -> Optional[float]:
     """
-    Thread-safe identity-based store mapping live data objects to their
-    `_DataContext`, without requiring the data object to be hashable.
+    Convert a duration from seconds to rounded milliseconds.
 
-    `models.Data` is a standard (non-frozen) dataclass, which Python makes unhashable by default.
-
-    Entries are keyed by `id(data)` (always hashable - just an int)
-    and cleaned up automatically via `weakref.finalize`, which only
-    requires the object to support weak references, not to be hashable.
+    :param value: Duration in seconds, or `None`.
+    :returns: Duration in milliseconds rounded to 3 decimals, or `None` if *value* is `None`.
     """
+    return round(value * 1_000.0, 3) if value is not None else None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Flow:
+    """
+    Where a data object comes from: the module which started its flow, when, and the modules it passed since.
+
+    Travels along with the data object from module to module - never stored on the data object itself.
+    """
+    source_id: str
+    """The id of the module which started the flow."""
+    started: float
+    """When the data object left that module, as time.monotonic."""
+    visited: frozenset[str] = frozenset()
+    """The ids of the modules the data object passed, so a module can tell that its links lead back into them."""
+
+
+current_flow: contextvars.ContextVar[Optional[Flow]] = contextvars.ContextVar("current_flow", default=None)
+"""
+The flow of the data object the current thread works on. Set by a module around processing a data object, so the
+module hands it on with whatever it passes on. A context variable is copied along with every call onto an event loop,
+so an async `_run` sees it as well.
+"""
+
+
+class _Ring:
+    """
+    One bucket per second for the current second and the `WINDOW_SECONDS` full seconds before it.
+
+    The bucket of a second is at the index second % SIZE. Moving on to a later second clears the buckets of the seconds
+    passed, at most SIZE of them. Not thread-safe on its own: its owner holds a lock around every call.
+    """
+    SIZE: int = WINDOW_SECONDS + 1
+    """The number of buckets: the current second, which is still running, and the full seconds of the last minute."""
+
+    __slots__ = ("_second",)
 
     def __init__(self) -> None:
-        """
-        Initialize an empty, lock-protected id-to-context map.
-        """
-        self._lock = threading.Lock()
-        """Guards all reads/writes of `_map`."""
-        self._map: Dict[int, _DataContext] = {}
-        """Maps `id(data)` to that object's `_DataContext`."""
+        self._second: Optional[int] = None
+        """The newest second the ring moved on to; `None` before the first call."""
 
-    def get(self, data) -> Optional[_DataContext]:
+    def _clear(self, index: int) -> None:
         """
-        Look up the context previously stored for *data*.
+        Empty one bucket.
 
-        :param data: The data object.
-        :returns: The associated `_DataContext`, or `None` if *data* has no context.
+        :param index: The index of the bucket.
         """
-        with self._lock:
-            return self._map.get(id(data))
+        raise NotImplementedError
 
-    def set(self, data, ctx: _DataContext) -> None:
+    def _move_to(self, second: int) -> None:
         """
-        Store *ctx* for *data* and register a finalizer that removes the
-        entry once *data* is garbage-collected.
+        Move the ring on to *second*, clearing the buckets of the seconds passed. An earlier second - a clock another
+        thread read a bit before - leaves the ring where it is.
 
-        Objects which do not support weak references (e.g. `None` returned by a
-        processor's `_run()`) are not stored: their entry could never be removed
-        again, and their id could be reused by an unrelated object later on.
-
-        :param data: The data object.
-        :param ctx: The data context.
-        :returns: None.
+        :param second: The current second.
         """
-        key = id(data)
-        try:
-            weakref.finalize(data, self._cleanup, key)
-        except TypeError:
+        if self._second is None:
+            self._second = second
             return
-        with self._lock:
-            self._map[key] = ctx
-
-    def _cleanup(self, key: int) -> None:
-        """
-        Delete the key from the map.
-
-        :param key: The `id()` of the data object being finalized.
-        :returns: None.
-        """
-        with self._lock:
-            self._map.pop(key, None)
-
-    def propagate(self, old_data, new_data) -> None:
-        """
-        Copy the context from `old_data` to `new_data` when a processor's
-        `_run()` returns a brand-new data object instead of the same one.
-        No-op if `old_data` has no context or `new_data` already has one.
-
-        :param old_data: The old data object.
-        :param new_data: The new data object.
-        :returns: None.
-        """
-        if old_data is new_data:
+        if second <= self._second:
             return
-        ctx = self.get(old_data)
-        if ctx is not None and self.get(new_data) is None:
-            self.set(new_data, ctx)
+        for passed in range(self._second + 1, min(second, self._second + self.SIZE) + 1):
+            self._clear(passed % self.SIZE)
+        self._second = second
+
+    def _index(self, second: int) -> Optional[int]:
+        """
+        The index of the bucket of *second*.
+
+        :param second: A second.
+        :returns: The index, or `None` for a second the ring does not hold: later than the newest or older than the
+            last minute.
+        """
+        if self._second is None or second > self._second or self._second - second >= self.SIZE:
+            return None
+        return second % self.SIZE
 
 
-data_context_map = _DataContextMap()
-"""
-Module-level singleton - the only instance used throughout the application.
-"""
-
-
-class _SlidingWindow:
+class _Counter(_Ring):
     """
-    Thread-safe event counter.
-
-    Records event timestamps in a rolling deque pruned to `window` seconds on every write.
-    `total` is a separate monotonically increasing lifetime counter.
+    Counts events per second of the last minute, and all events ever.
     """
+    __slots__ = ("_buckets", "total")
 
-    def __init__(self,
-                 window: float = 60.0) -> None:
-        """
-        :param window: Size in seconds of the rolling window used to prune old
-            timestamps and as the default for `rate()`.
-        """
-        self._lock = threading.Lock()
-        """Guards `_total` and `_dq`."""
-        self._window = window
-        """Default rolling-window size in seconds."""
-        self._dq: collections.deque[float] = collections.deque()
-        """Monotonic timestamps of events still within `_window` seconds of now."""
-        self._total: int = 0
-        """Lifetime count of events recorded, never pruned."""
+    def __init__(self) -> None:
+        super().__init__()
+        self._buckets: list[int] = [0] * self.SIZE
+        """The number of events of each second."""
+        self.total: int = 0
+        """The number of events ever added."""
 
-    def record(self) -> None:
-        """
-        Record one event at the current monotonic time.
+    def _clear(self, index: int) -> None:
+        self._buckets[index] = 0
 
-        :returns: None.
+    def add(self, second: int, count: int = 1) -> None:
         """
-        now = time.monotonic()
-        cutoff = now - self._window
-        with self._lock:
-            self._total += 1
-            self._dq.append(now)
-            while self._dq and self._dq[0] < cutoff:
-                self._dq.popleft()
+        Count events. One older than the last minute only counts in the total.
 
-    def rate(self, window: Optional[float] = None) -> float:
+        :param second: The second the events happened in.
+        :param count: The number of events.
         """
-        Events per second over the given *window* (seconds).
-        Defaults to the full constructor window when *window* is None.
+        self.total += count
+        if second != self._second:
+            self._move_to(second)
+            if self._second - second >= self.SIZE:
+                return
+        self._buckets[second % self.SIZE] += count
 
-        :param window: The window size in seconds.
-        :returns: The rate. 0.0 for a zero-length window.
+    def rate(self, window: int, second: int) -> float:
         """
-        w = window if window is not None else self._window
-        if w <= 0:
+        Events per second over the *window* full seconds before *second*.
+
+        :param window: The number of full seconds, at most `WINDOW_SECONDS`.
+        :param second: The current second, which is not over yet and so does not count.
+        :returns: The rate. 0.0 for an empty window.
+        """
+        if window <= 0:
             return 0.0
-        cutoff = time.monotonic() - w
-        with self._lock:
-            count = sum(1 for t in self._dq if t >= cutoff)
-        return count / w
-
-    @property
-    def total(self) -> int:
-        """
-        Monotonically increasing lifetime event count.
-
-        :returns: The total number of events ever recorded.
-        """
-        with self._lock:
-            return self._total
+        window = min(window, WINDOW_SECONDS)
+        self._move_to(second)
+        count = 0
+        for past in range(second - window, second):
+            index = self._index(past)
+            if index is not None:
+                count += self._buckets[index]
+        return count / window
 
 
-class _CircularStats:
+class _Durations(_Ring):
     """
-    Fixed-size circular buffer of float samples with mean and percentile support.
+    Keeps the sum, the number and the maximum of the durations of every second of the last minute.
     """
-
-    def __init__(self, maxlen: int = 1_000) -> None:
-        """
-        :param maxlen: Maximum number of samples retained; oldest samples are
-            evicted first once the buffer is full.
-        """
-        self._lock = threading.Lock()
-        """Guards `_buf`."""
-        self._buf: collections.deque[float] = collections.deque(maxlen=maxlen)
-        """Circular buffer of the most recent samples, oldest evicted first."""
-
-    def record(self, value: float) -> None:
-        """
-        Append a sample, evicting the oldest if the buffer is full.
-
-        :param value: The value in seconds to append.
-        :returns: None.
-        """
-        with self._lock:
-            self._buf.append(value)
-
-    def percentile(self, p: float) -> Optional[float]:
-        """
-        Nearest-rank percentile of the samples currently in the buffer.
-
-        :param p: p-th percentile (0-100).
-        :returns: Nearest-rank sample value. `None` when empty.
-        """
-        with self._lock:
-            if not self._buf:
-                return None
-            s = sorted(self._buf)
-        return s[max(0, min(int(len(s) * p / 100.0), len(s) - 1))]
-
-    @property
-    def mean(self) -> Optional[float]:
-        """
-        Arithmetic mean of the current window.
-        `None` when empty.
-
-        :returns: The mean of all samples currently in the buffer, or `None` if empty.
-        """
-        with self._lock:
-            return statistics.mean(self._buf) if self._buf else None
-
-    @property
-    def count(self) -> int:
-        """
-        Number of samples currently held in the buffer (≤ maxlen).
-
-        :returns: The current sample count.
-        """
-        with self._lock:
-            return len(self._buf)
-
-
-class _AtomicInt:
-    """
-    Monotonically increasing thread-safe integer counter.
-    """
+    __slots__ = ("_buckets",)
 
     def __init__(self) -> None:
-        """
-        Initialize the counter at zero.
-        """
-        self._lock = threading.Lock()
-        """Guards `_value`."""
-        self._value: int = 0
-        """Current counter value."""
+        super().__init__()
+        self._buckets: list[list[float]] = [[0.0, 0, 0.0] for _ in range(self.SIZE)]
+        """The sum, the number and the maximum of the durations of each second."""
 
-    def inc(self, n: int = 1) -> None:
-        """
-        Increment the counter.
+    def _clear(self, index: int) -> None:
+        bucket = self._buckets[index]
+        bucket[0], bucket[1], bucket[2] = 0.0, 0, 0.0
 
-        :param n: Amount to add to the counter. Defaults to 1.
-        :returns: None.
+    def add(self, second: int, duration: float) -> None:
         """
-        with self._lock:
-            self._value += n
+        Add a duration. One older than the last minute is ignored.
 
-    @property
-    def value(self) -> int:
+        :param second: The second the duration was measured in.
+        :param duration: The duration in seconds.
         """
-        Current counter value.
+        if second != self._second:
+            self._move_to(second)
+            if self._second - second >= self.SIZE:
+                return
+        bucket = self._buckets[second % self.SIZE]
+        bucket[0] += duration
+        bucket[1] += 1
+        if duration > bucket[2]:
+            bucket[2] = duration
 
-        :returns: The current value of the counter.
+    def summary(self, second: int) -> tuple[Optional[float], Optional[float], int]:
         """
-        with self._lock:
-            return self._value
+        Mean, maximum and number of the durations of the last minute.
+
+        :param second: The current second.
+        :returns: (mean, maximum, number); mean and maximum are `None` without durations.
+        """
+        self._move_to(second)
+        total, count, maximum = 0.0, 0, None
+        for bucket_total, bucket_count, bucket_maximum in self._buckets:
+            if bucket_count:
+                total += bucket_total
+                count += bucket_count
+                if maximum is None or bucket_maximum > maximum:
+                    maximum = bucket_maximum
+        return (total / count if count else None), maximum, count
+
+
+def _durations_ms(summary: tuple[Optional[float], Optional[float], int]) -> dict:
+    """
+    The durations of the last minute as reported.
+
+    :param summary: The summary of `_Durations`.
+    :returns: A dict with `mean` and `max` in milliseconds, and `sample_count`.
+    """
+    mean, maximum, count = summary
+    return {"mean": _ms(mean), "max": _ms(maximum), "sample_count": count}
 
 
 class ModuleMetrics:
@@ -374,39 +280,33 @@ class ModuleMetrics:
     def __init__(self,
                  module_id: str,
                  module_name: str,
-                 queue: Optional[_queue_module.Queue] = None,
+                 inbox: Optional[Sized] = None,
                  ) -> None:
         """
         :param module_id: Unique module identifier (`configuration.id`).
         :param module_name: Human-readable name (`configuration.module_name`).
-        :param queue: The module's own internal queue, if any, used to report
-            live queue depth in `snapshot()`.
+        :param inbox: The inbox of the module, if it has one, used to report its live depth in `snapshot()`.
         """
         self.module_id = module_id
         """Unique module identifier (`configuration.id`)."""
         self.module_name = module_name
         """Human-readable module name (`configuration.module_name`)."""
-        self._queue = queue
-        """The module's own internal queue, if any; used only for live depth reporting."""
+        self._inbox = inbox
+        """The inbox of the module, if it has one; used only for live depth reporting."""
 
-        # Throughput.
-        self._received = _SlidingWindow()
-        """Rolling counter of data objects entering `run()`."""
-        self._processed = _SlidingWindow()
-        """Rolling counter of data objects that successfully completed `_run()`."""
-
-        # Timing.
-        self._proc_time = _CircularStats(maxlen=1_000)  # time inside _run()
-        """Samples of wall-clock time spent inside `_run()`, in seconds."""
-        self._link_wait = _CircularStats(maxlen=1_000)  # ModuleWorker queue wait
-        """Samples of ModuleWorker queue wait time (link_wait), in seconds."""
-        self._int_wait = _CircularStats(maxlen=1_000)  # internal queue wait
-        """Samples of internal queue wait time (internal_wait), in seconds."""
-
-        # Errors / drops.
-        self._errors = _AtomicInt()
+        self._lock = threading.Lock()
+        """Guards every counter below. Recording takes it for a constant time, whatever the rate."""
+        self._received = _Counter()
+        """Data objects entering `run()`."""
+        self._processed = _Counter()
+        """Data objects that successfully completed `_run()`."""
+        self._processing_time = _Durations()
+        """Wall-clock time spent inside `_run()`, in seconds."""
+        self._wait = _Durations()
+        """The time data objects waited in the inbox of the module, in seconds."""
+        self._errors: int = 0
         """Lifetime count of processing errors."""
-        self._drops = _AtomicInt()
+        self._drops: int = 0
         """Lifetime count of data objects meant for this module, which were discarded before it could process them."""
 
     def record_received(self) -> None:
@@ -415,47 +315,35 @@ class ModuleMetrics:
 
         :returns: None.
         """
-        self._received.record()
+        second = _current_second()
+        with self._lock:
+            self._received.add(second)
 
-    def record_processed(self) -> None:
+    def record_processed(self, seconds: float) -> None:
         """
-        Call once per data object successfully completing _run().
+        Call once per data object successfully completing _run(), with the time it took.
 
+        :param seconds: Wall-clock duration in seconds of the _run() call. A negative one only counts the data object.
         :returns: None.
         """
-        self._processed.record()
+        second = _current_second()
+        with self._lock:
+            self._processed.add(second)
+            if seconds >= 0:
+                self._processing_time.add(second, seconds)
 
-    def record_processing_time(self, seconds: float) -> None:
+    def record_wait(self, seconds: float) -> None:
         """
-        Record the wall-clock duration of one `_run()` call.
+        Record how long one data object waited in the inbox of the module.
 
-        :param seconds: Wall-clock duration in seconds of one _run() call.
-        :returns: None.
-        """
-        if seconds >= 0:
-            self._proc_time.record(seconds)
-
-    def record_link_wait(self, seconds: float) -> None:
-        """
-        Record one ModuleWorker queue wait sample.
-
-        :param seconds: Elapsed time in seconds between _call_links() submitting data and this module's
-            run() being invoked (= ModuleWorker queue wait).
+        :param seconds: Elapsed time in seconds between run() putting the data object into the inbox and a thread of
+            the module taking it out.
         :returns: None.
         """
         if seconds >= 0:
-            self._link_wait.record(seconds)
-
-    def record_internal_wait(self, seconds: float) -> None:
-        """
-        Record one internal queue wait sample.
-
-        :param seconds: Elapsed time in seconds between run() queuing data and _process_queue() consuming
-            it (output modules / thread-safe processor modules only).
-        :returns: None.
-        """
-        if seconds >= 0:
-            self._int_wait.record(seconds)
+            second = _current_second()
+            with self._lock:
+                self._wait.add(second, seconds)
 
     def record_error(self) -> None:
         """
@@ -463,82 +351,73 @@ class ModuleMetrics:
 
         :returns: None.
         """
-        self._errors.inc()
+        with self._lock:
+            self._errors += 1
 
     def record_drop(self, count: int = 1) -> None:
         """
         Increment drop counter. Call wherever data meant for this module is discarded before the module
-        could process it: its own queue or the queue of a link to it is full, a newer data object replaced
-        it in latest-only mode, or a link was stopped before its backlog was worked off.
+        could process it: its inbox is full, a newer data object of the same sender replaced it in its
+        latest-only inbox, or the module was stopped before it worked off its inbox.
 
         :param count: The number of discarded data objects. Defaults to 1.
         :returns: None.
         """
         if count > 0:
-            self._drops.inc(count)
+            with self._lock:
+                self._drops += count
+
+    def processed_per_second(self, window: int) -> float:
+        """
+        Data objects processed per second over the last full seconds.
+
+        :param window: The number of full seconds, at most `WINDOW_SECONDS`.
+        :returns: The rate.
+        """
+        second = _current_second()
+        with self._lock:
+            return self._processed.rate(window, second)
 
     def snapshot(self) -> dict:
         """
-        JSON-serializable snapshot of all current metrics (latencies in ms).
+        JSON-serializable snapshot of all current metrics (durations in ms).
 
         :returns: A dict with `module_id`, `module_name`, `throughput`,
-            `processing_time_ms`, `link_queue_wait_ms`, `internal_queue_wait_ms`,
-            `queue`, and `errors` keys.
+            `processing_time_ms`, `queue_wait_ms`, `queue`, and `errors` keys.
         """
-
-        def _ms(v: Optional[float]) -> Optional[float]:
-            """
-            Convert a duration from seconds to rounded milliseconds.
-
-            :param v: Duration in seconds, or `None`.
-            :returns: Duration in milliseconds rounded to 3 decimals, or `None` if *v* is `None`.
-            """
-            return round(v * 1_000.0, 3) if v is not None else None
+        second = _current_second()
+        with self._lock:
+            received = [self._received.rate(window, second) for window in (1, 10, WINDOW_SECONDS)]
+            processed = [self._processed.rate(window, second) for window in (1, 10, WINDOW_SECONDS)]
+            received_total, processed_total = self._received.total, self._processed.total
+            processing_time = self._processing_time.summary(second)
+            wait = self._wait.summary(second)
+            errors, drops = self._errors, self._drops
 
         return {
             "module_id": self.module_id,
             "module_name": self.module_name,
             "throughput": {
-                "received_per_sec_1s": round(self._received.rate(1), 2),
-                "received_per_sec_10s": round(self._received.rate(10), 2),
-                "received_per_sec_60s": round(self._received.rate(60), 2),
-                "received_total": self._received.total,
-                "processed_per_sec_1s": round(self._processed.rate(1), 2),
-                "processed_per_sec_10s": round(self._processed.rate(10), 2),
-                "processed_per_sec_60s": round(self._processed.rate(60), 2),
-                "processed_total": self._processed.total,
+                "received_per_sec_1s": round(received[0], 2),
+                "received_per_sec_10s": round(received[1], 2),
+                "received_per_sec_60s": round(received[2], 2),
+                "received_total": received_total,
+                "processed_per_sec_1s": round(processed[0], 2),
+                "processed_per_sec_10s": round(processed[1], 2),
+                "processed_per_sec_60s": round(processed[2], 2),
+                "processed_total": processed_total,
             },
-            "processing_time_ms": {
-                "p50": _ms(self._proc_time.percentile(50)),
-                "p95": _ms(self._proc_time.percentile(95)),
-                "p99": _ms(self._proc_time.percentile(99)),
-                "mean": _ms(self._proc_time.mean),
-                "sample_count": self._proc_time.count,
-            },
-            "link_queue_wait_ms": {
-                # ModuleWorker queue: how long data waited before run() was called.
-                "p50": _ms(self._link_wait.percentile(50)),
-                "p95": _ms(self._link_wait.percentile(95)),
-                "p99": _ms(self._link_wait.percentile(99)),
-                "mean": _ms(self._link_wait.mean),
-                "sample_count": self._link_wait.count,
-            },
-            "internal_queue_wait_ms": {
-                # Module's own queue: how long data waited between run() and _run().
-                # Only populated for output modules and thread-safe processor modules.
-                "p50": _ms(self._int_wait.percentile(50)),
-                "p95": _ms(self._int_wait.percentile(95)),
-                "p99": _ms(self._int_wait.percentile(99)),
-                "mean": _ms(self._int_wait.mean),
-                "sample_count": self._int_wait.count,
-            },
+            # Mean and maximum of the last minute.
+            "processing_time_ms": _durations_ms(processing_time),
+            # How long data waited in the inbox of the module before a thread of the module took it.
+            "queue_wait_ms": _durations_ms(wait),
             "queue": {
-                # Live depth of the module's own internal queue (None if not applicable).
-                "current_depth": self._queue.qsize() if self._queue is not None else None,
+                # Live depth of the inbox of the module (None for a module without one).
+                "current_depth": len(self._inbox) if self._inbox is not None else None,
             },
             "errors": {
-                "error_total": self._errors.value,
-                "drop_total": self._drops.value,
+                "error_total": errors,
+                "drop_total": drops,
             },
         }
 
@@ -572,11 +451,10 @@ class MetricsRegistry:
                 """Maps module_id to its `ModuleMetrics` instance."""
                 obj._module_lock = threading.Lock()
                 """Guards `_modules`."""
-                # Per-flow E2E latency: keyed by source module_id.
-                obj._flows: Dict[str, _CircularStats] = {}
-                """Maps source module_id (flow key) to its end-to-end latency samples."""
+                obj._flows: Dict[str, _Durations] = {}
+                """Maps the flow key (`<source_id>-><output_id>`) to its end-to-end latencies."""
                 obj._flow_lock = threading.Lock()
-                """Guards `_flows` (only for adding/removing keys; `_CircularStats` is self-locking)."""
+                """Guards `_flows` and the latencies in it."""
                 cls._instance = obj
         return cls._instance
 
@@ -584,19 +462,19 @@ class MetricsRegistry:
             self,
             module_id: str,
             module_name: str,
-            queue: Optional[_queue_module.Queue] = None,
+            inbox: Optional[Sized] = None,
     ) -> ModuleMetrics:
         """
         Returns the `ModuleMetrics` for *module_id*, creating it on first call.
         Thread-safe.
 
         A module which is re-created under the same id (e.g. after its configuration changed) keeps
-        its counters, but `module_name` and `queue` are taken over from the new instance - otherwise
-        the queue depth would keep reporting the queue of the discarded instance.
+        its counters, but `module_name` and `inbox` are taken over from the new instance - otherwise
+        the queue depth would keep reporting the inbox of the discarded instance.
 
         :param module_id: Unique module identifier (`configuration.id`).
         :param module_name: Human-readable name (`configuration.module_name`).
-        :param queue: Pass the module's internal queue for live depth reporting.
+        :param inbox: Pass the inbox of the module for live depth reporting.
         :returns: The `ModuleMetrics` instance for *module_id*.
         """
         with self._module_lock:
@@ -605,11 +483,11 @@ class MetricsRegistry:
                 metrics = self._modules[module_id] = ModuleMetrics(
                     module_id=module_id,
                     module_name=module_name,
-                    queue=queue,
+                    inbox=inbox,
                 )
             else:
                 metrics.module_name = module_name
-                metrics._queue = queue
+                metrics._inbox = inbox
             return metrics
 
     def get(self, module_id: str) -> Optional[ModuleMetrics]:
@@ -639,22 +517,23 @@ class MetricsRegistry:
 
     def record_end_to_end(self, source_id: str, output_id: str, seconds: float) -> None:
         """
-        Record one end-to-end latency sample for the flow identified by the
-        (*source_id*, *output_id*) pair — a distinct histogram per source/sink combination.
+        Record one end-to-end latency for the flow identified by the
+        (*source_id*, *output_id*) pair — kept apart per source/sink combination.
 
         :param source_id: The configuration id of the originating module.
         :param output_id: The configuration id of the recording module at the end.
         :param seconds: Elapsed time in seconds between start and end of a flow.
         :returns: None.
         """
-        key = f"{source_id}->{output_id}"
         if seconds < 0:
             return
+        key = f"{source_id}->{output_id}"
+        second = _current_second()
         with self._flow_lock:
-            if key not in self._flows:
-                self._flows[key] = _CircularStats(maxlen=2_000)
-        # Record outside the lock - _CircularStats is internally thread-safe.
-        self._flows[key].record(seconds)
+            latencies = self._flows.get(key)
+            if latencies is None:
+                latencies = self._flows[key] = _Durations()
+            latencies.add(second, seconds)
 
     def overall_performance(self) -> dict:
         """
@@ -673,7 +552,7 @@ class MetricsRegistry:
         with self._module_lock:
             modules = list(self._modules.values())
 
-        rates = [m._processed.rate(60) * 60.0 for m in modules]
+        rates = [m.processed_per_second(WINDOW_SECONDS) * 60.0 for m in modules]
         if not rates:
             return {
                 "processed_per_min_min": None,
@@ -697,9 +576,8 @@ class MetricsRegistry:
         {
           "modules": [ <ModuleMetrics.snapshot()>, ... ],
           "flows": {
-            "<source_module_id>": {
-              "end_to_end_latency_ms": { "p50": ..., "p95": ..., "p99": ...,
-                                         "mean": ..., "sample_count": ... }
+            "<source_module_id>-><end_module_id>": {
+              "end_to_end_latency_ms": {"mean": ..., "max": ..., "sample_count": ...}
             },
             ...
           }
@@ -707,37 +585,16 @@ class MetricsRegistry:
 
         :returns: A dict with a `modules` list and a `flows` dict, as described above.
         """
-
-        def _ms(v: Optional[float]) -> Optional[float]:
-            """
-            Convert a duration from seconds to rounded milliseconds.
-
-            :param v: Duration in seconds, or `None`.
-            :returns: Duration in milliseconds rounded to 3 decimals, or `None` if *v* is `None`.
-            """
-            return round(v * 1_000.0, 3) if v is not None else None
-
-        # Snapshot outside the lock - sorting the samples of every module takes a while, and
-        # get() is called in the data path whenever data is dropped.
+        # The modules are snapshot outside the registry lock: get() is called in the data path whenever data is
+        # dropped, and each module takes its own lock.
         with self._module_lock:
             module_metrics = list(self._modules.values())
         modules = [m.snapshot() for m in module_metrics]
 
+        second = _current_second()
         with self._flow_lock:
-            flow_ids = list(self._flows.keys())
-
-        flows = {}
-        for fid in flow_ids:
-            stats = self._flows[fid]
-            flows[fid] = {
-                "end_to_end_latency_ms": {
-                    "p50": _ms(stats.percentile(50)),
-                    "p95": _ms(stats.percentile(95)),
-                    "p99": _ms(stats.percentile(99)),
-                    "mean": _ms(stats.mean),
-                    "sample_count": stats.count,
-                }
-            }
+            flows = {key: {"end_to_end_latency_ms": _durations_ms(latencies.summary(second))}
+                     for key, latencies in self._flows.items()}
 
         return {"modules": modules, "flows": flows}
 

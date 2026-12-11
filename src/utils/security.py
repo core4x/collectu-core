@@ -94,9 +94,9 @@ def get_public_key(kid: str) -> Optional[PublicKeyType]:
     received from the hub - so without the cache every task cost an extra round trip, on the
     thread that is supposed to be polling for the next one.
 
-    Not for ever, though: a key is read again after config.HUB_JWKS_CACHE_SECONDS. It used to be kept until this app
-    restarted, and a key the hub had removed from its key set - because it leaked - went on verifying tasks here,
-    which is the one case removing it is for. Read again and not found, it is forgotten and the task refused.
+    Not for ever, though: a key is read again after config.HUB_JWKS_CACHE_SECONDS, so a key the hub removed from its
+    key set - because it leaked, the one case removing it is for - stops verifying tasks here. Read again and not
+    found, it is forgotten and the task refused.
 
     While the key set can not be read - the hub is unreachable, or answers an error - the key last seen stays: a
     task is handed out once, and an unreachable key set must not drop it. That a key is gone is only ever learned

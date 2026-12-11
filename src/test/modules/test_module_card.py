@@ -1,8 +1,7 @@
 """
 The dashboard card of a module: a module declares the type of its card in `card` and shows something with
 `show_card`. Every change of what the card shows is counted and announced, so the dashboard sends a card when it
-changes rather than reading every card over and over. `latest_data` is the same value, under the name older module
-versions and custom modules assign.
+changes rather than reading every card over and over.
 """
 import threading
 import unittest
@@ -95,30 +94,6 @@ class TestCard(unittest.TestCase):
         self.assertIsNone(module.card_content)
         self.assertEqual((module.card_version, heard), (2, [module]))
 
-    def test_latest_data_is_the_card_content_both_ways(self):
-        module = _card()
-
-        module.latest_data = {"type": "text"}
-        self.assertIs(module.card_content, module.latest_data)
-        module.show_card(v=1)
-
-        self.assertIs(module.latest_data, module.card_content)
-        self.assertEqual(module.card_version, 2)
-
-    def test_a_module_declaring_latest_data_in_its_class_shows_what_it_assigns(self):
-        class _Custom(AbstractModule):
-            latest_data = {}
-
-        module, heard = _Custom(SimpleNamespace(id="old", module_name="processors.dashboard.custom", active=True,
-                                                links=[])), []
-        base.CARD_LISTENERS.append(heard.append)
-        self.assertEqual(module.card_content, {})
-
-        module.latest_data = {"id": "old", "type": "bar"}
-
-        self.assertEqual(module.card_content, {"id": "old", "type": "bar"})
-        self.assertEqual((module.card_version, heard), (1, [module]))
-
     def test_show_card_without_a_card_warns_once(self):
         module = _module()
 
@@ -133,8 +108,8 @@ class TestCard(unittest.TestCase):
     def test_every_assignment_counts(self):
         module = _module()
 
-        module.latest_data = {"type": "text", "value": 1}
-        module.latest_data = {"type": "text", "value": 2}
+        module.card_content = {"type": "text", "value": 1}
+        module.card_content = {"type": "text", "value": 2}
 
         self.assertEqual(module.card_content, {"type": "text", "value": 2})
         self.assertEqual(module.card_version, 2)
@@ -144,7 +119,7 @@ class TestCard(unittest.TestCase):
         heard = []
         base.CARD_LISTENERS.append(heard.append)
 
-        module.latest_data = {"type": "text"}
+        module.card_content = {"type": "text"}
 
         self.assertEqual(heard, [module])
 

@@ -15,14 +15,15 @@ from unittest import mock
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 try:
-    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "deps.py")):
+    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "auth.py")):
         raise ImportError("The interface submodule is not checked out.")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
     import config
-    import interface.api_v1.routers.deps as deps
+    import interface.api_v1.routers.auth as auth
     import interface.api_v1.routers.v1.login as login
+    from pipeline import Pipeline
     from interface.api_v1.routers.v1 import api_router
     from test.api.test_api_permissions import ENVIRONMENT, FakeResponse, VIEWER, hub
 
@@ -51,10 +52,10 @@ class HubSignInTestCase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         # What the hub answered about a caller is kept for a moment - not from one test to the next.
-        deps.forget_identity()
-        self.addCleanup(deps.forget_identity)
+        auth.forget_identity()
+        self.addCleanup(auth.forget_identity)
         # Who the session is, asked as after every sign-in.
-        patcher = mock.patch.object(deps.session, "get", side_effect=hub(permissions=VIEWER))
+        patcher = mock.patch.object(auth.session, "get", side_effect=hub(permissions=VIEWER))
         patcher.start()
         self.addCleanup(patcher.stop)
         self.answers: list[FakeResponse] = []
@@ -63,6 +64,7 @@ class HubSignInTestCase(unittest.TestCase):
         self.addCleanup(patcher.stop)
         app = FastAPI()
         app.include_router(api_router, prefix="/api/v1")
+        app.state.pipeline = Pipeline()
         self.client = TestClient(app, base_url="https://testserver")
 
     def _start(self):
@@ -116,7 +118,7 @@ class TestHubSignIn(HubSignInTestCase):
 
     def test_somebody_the_hub_does_not_let_see_this_app_is_refused(self):
         self._start()
-        with mock.patch.object(deps.session, "get", side_effect=hub(permissions=VIEWER, app_owner_id=None)):
+        with mock.patch.object(auth.session, "get", side_effect=hub(permissions=VIEWER, app_owner_id=None)):
             response = self._poll(SESSION)
 
         self.assertNotEqual(response.status_code, 200)

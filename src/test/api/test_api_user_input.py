@@ -7,18 +7,17 @@ import unittest
 from unittest import mock
 
 # Internal imports.
-import data_layer
 from test.helpers import GlobalStateTestCase
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 try:
-    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "deps.py")):
+    if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "auth.py")):
         raise ImportError("The interface submodule is not checked out.")
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    import interface.api_v1.routers.deps as deps
+    import interface.api_v1.routers.auth as auth
     import interface.api_v1.routers.v1.user_input as user_input
     from interface.api_v1.routers.v1 import api_router
 
@@ -60,13 +59,15 @@ class TestUserInputUser(GlobalStateTestCase):
         os.environ.update({"API_AUTHENTICATION": "1", "APP_ID": "11111111-1111-1111-1111-111111111111"})
         self.app = FastAPI()
         self.app.include_router(api_router, prefix="/api/v1")
+        self.app.state.pipeline = self.pipeline
         self.client = TestClient(self.app, base_url="https://testserver")
         self.asks = AsksForTheUser()
         self.does_not_ask = DoesNotAsk()
-        data_layer.module_data = {"asks": self.asks, "does_not_ask": self.does_not_ask}
+        self.put("asks", self.asks)
+        self.put("does_not_ask", self.does_not_ask)
 
     def _as(self, caller):
-        self.app.dependency_overrides[deps.get_identity] = lambda: caller
+        self.app.dependency_overrides[auth.get_identity] = lambda: caller
 
     def _send(self, module_id: str):
         response = self.client.post("/api/v1/user_input", json={"module_id": module_id, "measurement": "m",
@@ -74,14 +75,14 @@ class TestUserInputUser(GlobalStateTestCase):
         self.assertEqual(response.status_code, 204)
 
     def test_the_local_administrator(self):
-        self._as(deps._identity(username="admin", held=(), unrestricted=True, authentication_required=True))
+        self._as(auth._identity(username="admin", held=(), unrestricted=True, authentication_required=True))
         self._send("asks")
         data, user = self.asks.received[0]
         self.assertEqual(data.fields, {"decision": "approved"})
         self.assertEqual(user, {"username": "admin", "authenticated": True})
 
     def test_a_hub_account_is_asked_for_its_name_only_where_a_module_needs_it(self):
-        self._as(deps._identity(username="", held=("app:read",), unrestricted=False, authentication_required=True,
+        self._as(auth._identity(username="", held=("app:read",), unrestricted=False, authentication_required=True,
                                 owner_id="owner", hub_token="hub-token"))
         with mock.patch.object(user_input, "hub_username", return_value="max@bau.de") as hub_username:
             self._send("does_not_ask")
@@ -92,7 +93,7 @@ class TestUserInputUser(GlobalStateTestCase):
         self.assertEqual(len(self.does_not_ask.received), 1)
 
     def test_without_authentication_the_user_is_unknown(self):
-        self._as(deps._identity(username="", held=(), unrestricted=True, authentication_required=False))
+        self._as(auth._identity(username="", held=(), unrestricted=True, authentication_required=False))
         self._send("asks")
         self.assertEqual(self.asks.received[0][1], {"username": "", "authenticated": False})
 

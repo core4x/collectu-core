@@ -3,7 +3,7 @@ The mothership functionality provides an interface to other apps,
 which allow to check the current status or remote control of this app.
 """
 import os
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING
 import json
 from threading import Thread
 from datetime import datetime, timezone
@@ -24,6 +24,10 @@ import utils.updater
 import utils.hierarchy
 import utils.security
 import utils.resilient_session
+import utils.plugin_interface
+import configuration_library
+if TYPE_CHECKING:
+    from pipeline import Pipeline
 
 # Third party imports.
 import requests
@@ -204,9 +208,11 @@ class DatabaseWorker:
             time.sleep(1)
 
 
-def start():
+def start(pipeline: "Pipeline"):
     """
     Start to send messages to the motherships and request todos from them.
+
+    :param pipeline: The pipeline of this app, which is reported and which the tasks act on.
     """
     # Get all configured motherships.
     motherships: List[str] = json.loads(os.environ.get('MOTHERSHIPS', "[]"))
@@ -218,10 +224,12 @@ def start():
     if bool(int(os.environ.get('REPORT_TO_HUB', '1'))) and os.environ.get('HUB_API_ACCESS_TOKEN', None):
         logger.info(f"Started mothership communication to {config.HUB_APP_ADDRESS}.")
         Thread(target=_report_hub,
+               args=(pipeline,),
                daemon=True,
                name="Mothership_Hub_Report_Worker").start()
         time.sleep(3)  # We have to wait before requesting tasks, until the initial app was created.
         Thread(target=_request_hub_tasks,
+               args=(pipeline,),
                daemon=True,
                name="Mothership_Hub_Request_Worker").start()
     elif bool(int(os.environ.get('REPORT_TO_HUB', '1'))) and not os.environ.get('HUB_API_ACCESS_TOKEN', None):
@@ -230,11 +238,11 @@ def start():
 
     for mothership in motherships:
         Thread(target=_report,
-               args=(mothership,),
+               args=(mothership, pipeline),
                daemon=True,
                name="Mothership_Report_Worker_{0}".format(mothership)).start()
         Thread(target=_request_tasks,
-               args=(mothership,),
+               args=(mothership, pipeline),
                daemon=True,
                name="Mothership_Request_Worker_{0}".format(mothership)).start()
 
@@ -353,10 +361,39 @@ def _get_installed_packages() -> List[models.InstalledPackage]:
     return packages
 
 
-def _get_report_data(last_log_time: Optional[datetime] = None,
-                     last_configuration: Optional[str] = None,
+_installed_packages: Optional[Tuple[int, str]] = None
+"""The installed packages as sent to the motherships, and the number of installations they were read after."""
+
+
+def _installed_packages_json() -> str:
+    """
+    The installed packages as sent to the motherships, read again only once a package was installed since
+    (see `utils.plugin_interface.installations`): reading them walks the metadata of every package of the environment,
+    which takes a few hundred milliseconds, and the report is sent every few seconds.
+
+    Dumped through __dict__ like the logs of the report - json.dumps would otherwise fall back to default=str and
+    serialize each dataclass as its repr rather than as an object. A license field the metadata leaves empty is left
+    out rather than sent as null: most packages leave two of the three empty, and a hub that knows no license fields
+    ignores them anyway.
+
+    :returns: The packages, serialized.
+    """
+    global _installed_packages
+    installations = utils.plugin_interface.installations()
+    cached = _installed_packages
+    if cached is None or cached[0] != installations:
+        cached = (installations, json.dumps([{key: value for key, value in package.__dict__.items()
+                                              if value is not None and value != []}
+                                             for package in _get_installed_packages()], default=str))
+        _installed_packages = cached
+    return cached[1]
+
+
+def _get_report_data(pipeline: "Pipeline",
+                     last_log_time: Optional[datetime] = None,
+                     last_configuration: Optional[int] = None,
                      last_installed_packages: Optional[str] = None
-                     ) -> Tuple[Dict[str, Any], Optional[datetime], str, str]:
+                     ) -> Tuple[Dict[str, Any], Optional[datetime], int, str]:
     """
     Create the data to be sent to the motherships.
 
@@ -365,16 +402,18 @@ def _get_report_data(last_log_time: Optional[datetime] = None,
     the returned tracking values after a successful sending, so failed reports are retried with
     the complete data.
 
+    :param pipeline: The pipeline of this app.
     :param last_log_time: The timestamp of the newest log already sent to this mothership.
-    :param last_configuration: The serialized configuration last sent to this mothership.
+    :param last_configuration: The version of the configuration last sent to this mothership (see
+        `Pipeline.version`).
     :param last_installed_packages: The serialized package list last sent to this mothership.
     :return: A tuple containing the report data, the timestamp of the newest included log
-             (or last_log_time if no new logs exist), the serialized current configuration,
+             (or last_log_time if no new logs exist), the version of the current configuration,
              and the serialized current package list.
     """
     mothership_data = {
         # Determine the status of the app (check if modules are configured).
-        "status": "running" if len(data_layer.module_data) > 0 else "inactive",
+        "status": "running" if pipeline.modules else "inactive",
         "version": data_layer.version,
         "description": os.environ.get("APP_DESCRIPTION", "-"),
         "allowed_commands": _allowed_commands()
@@ -387,20 +426,14 @@ def _get_report_data(last_log_time: Optional[datetime] = None,
 
     # Only send the configuration if it changed since the last successful report.
     # Reported as configured, secrets included.
-    configuration = json.dumps(getattr(data_layer.configuration, "configuration_dict", []), default=str)
+    configuration = pipeline.version
     if configuration != last_configuration:
-        mothership_data["configuration"] = json.loads(configuration)
+        mothership_data["configuration"] = json.loads(json.dumps(pipeline.configuration_dict, default=str))
 
     # Same for the installed packages: the list is stable for the lifetime of an environment
     # and only changes when a module requirement gets installed, so resending it on every
     # heartbeat would be pure noise.
-    # Dumped through __dict__ like the logs below - json.dumps would otherwise fall back to
-    # default=str and serialize each dataclass as its repr rather than as an object. A license
-    # field the metadata leaves empty is left out rather than sent as null: most packages
-    # leave two of the three empty, and a hub that knows no license fields ignores them anyway.
-    installed_packages = json.dumps([{key: value for key, value in package.__dict__.items()
-                                      if value is not None and value != []}
-                                     for package in _get_installed_packages()], default=str)
+    installed_packages = _installed_packages_json()
     if installed_packages != last_installed_packages:
         mothership_data["installed_packages"] = json.loads(installed_packages)
 
@@ -426,10 +459,11 @@ def _get_report_data(last_log_time: Optional[datetime] = None,
     return mothership_data, newest_log_time, configuration, installed_packages
 
 
-def process_tasks(task: dict[str, str | list]):
+def process_tasks(pipeline: "Pipeline", task: dict[str, str | list]):
     """
     Process a task.
 
+    :param pipeline: The pipeline of this app.
     :param task: The task to process.
     """
     command = task.get("command", None)
@@ -446,9 +480,9 @@ def process_tasks(task: dict[str, str | list]):
     if command == "restart":
         utils.updater.restart_application()
     elif command == "start":
-        data_layer.configuration.restart()
+        pipeline.restart()
     elif command == "stop":
-        data_layer.configuration.stop()
+        pipeline.stop()
     elif command == "update":
         git_access_token = task.get("git_access_token", None)
         if git_access_token:
@@ -458,15 +492,13 @@ def process_tasks(task: dict[str, str | list]):
                 file.write(git_access_token)
         utils.updater.update_app()
     elif command == "load":
-        errors = data_layer.configuration.load_configuration_from_stream(
-            content=json.dumps(task.get("configuration")))
+        errors = pipeline.load(json.dumps(task.get("configuration")))
         if errors:
             logger.error(
                 "The following errors occurred while trying to deserialize the configuration:\n" +
                 "\n".join("{}: {}".format(k, v) for k, v in errors.items()))
     elif command == "save":
-        success, error = data_layer.configuration.save_configuration_as_file(
-            content=json.dumps(task.get("configuration")))
+        success, error = configuration_library.save_file(json.dumps(task.get("configuration")))
         if not success:
             logger.error("Could not save file: {0}".format(error))
     else:
@@ -517,15 +549,17 @@ def _hub_login(session: requests.Session, log_times: Dict[str, datetime], addres
         return False
 
 
-def _report_hub():
+def _report_hub(pipeline: "Pipeline"):
     """
     Sends post request containing current app data cyclically to the hub.
     This function is called in a separate thread.
+
+    :param pipeline: The pipeline of this app.
     """
     logged_in = False
     session = utils.resilient_session.create_resilient_session()
     last_log_time: Optional[datetime] = None
-    last_configuration: Optional[str] = None
+    last_configuration: Optional[int] = None
     last_installed_packages: Optional[str] = None
 
     while data_layer.running:
@@ -536,7 +570,7 @@ def _report_hub():
         if logged_in:
             try:
                 json_data, newest_log_time, sent_configuration, sent_installed_packages = _get_report_data(
-                    last_log_time, last_configuration, last_installed_packages)
+                    pipeline, last_log_time, last_configuration, last_installed_packages)
                 json_data["app_id"] = os.environ.get("APP_ID")
                 response = session.post(url=f"{config.HUB_APP_ADDRESS}",
                                         timeout=(config.DEFAULT_REQUEST_TIMEOUT, config.DEFAULT_REQUEST_TIMEOUT),
@@ -555,7 +589,7 @@ def _report_hub():
         _sleep_remaining(cycle_start, config.REPORT_INTERVAL)
 
 
-def _request_hub_tasks():
+def _request_hub_tasks(pipeline: "Pipeline"):
     """
     Send get request (requesting new todos) cyclically to the mothership.
 
@@ -566,6 +600,8 @@ def _request_hub_tasks():
     "configuration": [json_config]  # If 'load' or 'save' is the command.
     "git_access_token": str  # if 'update' is the command. Is optional!
     }
+
+    :param pipeline: The pipeline of this app, which the tasks act on.
     """
     session = utils.resilient_session.create_resilient_session()
     logged_in = False
@@ -597,9 +633,9 @@ def _request_hub_tasks():
                                             "The hub only ever hands a task out once."
                                             .format(task.get("id", "-"), task.get("command", "-")))
                         else:
-                            process_tasks(task)
+                            process_tasks(pipeline, task)
                     else:
-                        process_tasks(task)
+                        process_tasks(pipeline, task)
             except Exception as e:
                 logged_in = False
                 _log_error_throttled(data_layer.last_mothership_receiving_error_log, config.HUB_TASK_ADDRESS,
@@ -609,17 +645,18 @@ def _request_hub_tasks():
         _sleep_remaining(cycle_start, config.REQUEST_INTERVAL)
 
 
-def _report(mothership: str):
+def _report(mothership: str, pipeline: "Pipeline"):
     """
     Sends post request containing current app data cyclically to the mothership.
     This function is called in a separate thread.
 
     :param mothership: The mothership address.
+    :param pipeline: The pipeline of this app.
     """
     session = utils.resilient_session.create_resilient_session()
     session.headers.update({'Accept': 'application/json', 'Content-Type': 'application/json'})
     last_log_time: Optional[datetime] = None
-    last_configuration: Optional[str] = None
+    last_configuration: Optional[int] = None
     last_installed_packages: Optional[str] = None
 
     while data_layer.running:
@@ -627,7 +664,7 @@ def _report(mothership: str):
 
         try:
             json_data, newest_log_time, sent_configuration, sent_installed_packages = _get_report_data(
-                last_log_time, last_configuration, last_installed_packages)
+                pipeline, last_log_time, last_configuration, last_installed_packages)
             json_data["app_id"] = os.environ.get("APP_ID")
             response = session.post(url=f"{mothership}/api/v1/app",
                                     timeout=(config.DEFAULT_REQUEST_TIMEOUT, config.DEFAULT_REQUEST_TIMEOUT),
@@ -644,7 +681,7 @@ def _report(mothership: str):
         _sleep_remaining(cycle_start, config.REPORT_INTERVAL)
 
 
-def _request_tasks(mothership):
+def _request_tasks(mothership: str, pipeline: "Pipeline"):
     """
     Send get request (requesting new todos) cyclically to the mothership.
 
@@ -657,6 +694,7 @@ def _request_tasks(mothership):
     }
 
     :param mothership: The mothership address.
+    :param pipeline: The pipeline of this app, which the tasks act on.
     """
     session = utils.resilient_session.create_resilient_session()
     session.headers.update({'Accept': 'application/json', 'Content-Type': 'application/json'})
@@ -665,9 +703,8 @@ def _request_tasks(mothership):
         cycle_start = time.monotonic()
 
         try:
-            # `/task/app_id/{app_id}`, matching the hub — see HUB_TASK_ADDRESS above,
-            # which has always addressed tasks this way. The two are now spelled the
-            # same, so a mothership is a mothership whether it is the hub or a peer.
+            # `/task/app_id/{app_id}`, as the hub's (see HUB_TASK_ADDRESS), so a mothership is
+            # a mothership whether it is the hub or a peer.
             response = session.get(url=f"{mothership}/api/v1/task/app_id/{os.environ.get('APP_ID')}",
                                    timeout=(config.DEFAULT_REQUEST_TIMEOUT, config.DEFAULT_REQUEST_TIMEOUT),
                                    headers={'Accept': 'application/json', 'Content-Type': 'application/json'})
@@ -676,7 +713,7 @@ def _request_tasks(mothership):
             for task in json_response:
                 logger.info("Received task '{0}' from mothership '{1}'."
                             .format(task.get("command", "No command given..."), mothership))
-                process_tasks(task)
+                process_tasks(pipeline, task)
         except Exception as e:
             _log_error_throttled(data_layer.last_mothership_receiving_error_log, mothership,
                                  "Could not request or process todos from mothership '{0}': {1}"

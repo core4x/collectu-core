@@ -35,7 +35,7 @@ its files relative to the directory it runs from. `helpers.py` has what keeps th
 - `AppTestCase` additionally registers the fake modules and creates a `Configuration` the way `main.py` does. A
   configuration is written with `module_config`, and a running module is found with `instance`.
 - The fake modules (`Client`, `ClientVariable`, `ClientTag`, `Source`, `Multiplier`, `Collector` and `Buffer`)
-  follow the contract of real modules. Their data comes from the test, through `emit`, and arrives in an `Inbox`.
+  follow the contract of real modules. Their data comes from the test, through `emit`, and arrives in a `Received`.
 
-Nothing waits a fixed time for another thread: `wait_for` and `Inbox.wait_for` return as soon as the condition holds.
+Nothing waits a fixed time for another thread: `wait_for` and `Received.wait_for` return as soon as the condition holds.
 A test never reaches the hub - its session is stood in for - and leaves no file behind in the checkout.

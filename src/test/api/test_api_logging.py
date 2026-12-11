@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 # Internal imports.
+from pipeline import Pipeline
 from test.helpers import records_reaching_the_app
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -59,12 +60,12 @@ class TestStart(unittest.TestCase):
 
     def test_the_logs_of_uvicorn_reach_the_handlers_of_the_app(self):
         """
-        Its loggers used to have no handlers and not to propagate, so the traceback of a route that raised showed on
-        the console of the machine and nowhere else - not in the log file, not in the reports.
+        So the traceback of a route that raised reaches the log file and the reports, not only the console of the
+        machine.
         """
         reached = records_reaching_the_app(self, "uvicorn")
 
-        self.api.start()
+        self.api.start(Pipeline())
         logging.getLogger("uvicorn.error").error("Exception in ASGI application")
         logging.getLogger("uvicorn.access").info('127.0.0.1:50000 - "GET /api/v1/log HTTP/1.1" 200')
 

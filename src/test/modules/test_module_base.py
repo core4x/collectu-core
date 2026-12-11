@@ -1,5 +1,3 @@
-import logging
-import queue
 import random
 import threading
 import time
@@ -11,21 +9,12 @@ from unittest import mock
 import config
 import data_layer
 import models
-from configuration import Configuration
-from metrics import metrics_registry, data_context_map, _DataContext
-from modules.base.base import AbstractModule, ModuleWorker, QueueMonitor, describe_module
+from pipeline import Pipeline
+from metrics import Flow, current_flow, metrics_registry
+from modules.base.base import AbstractModule, describe_module
 from modules.base.outputs.base import AbstractOutputModule
 from modules.base.processors.base import AbstractProcessorModule
-
-
-def _levels(logs) -> list[str]:
-    """Returns the level names of the captured log records in order."""
-    return [record.levelname for record in logs.records]
-
-
-def _messages(logs, level: str) -> list[str]:
-    """Returns the messages of the captured log records with the given level."""
-    return [record.getMessage() for record in logs.records if record.levelname == level]
+from test.helpers import wait_for
 
 
 class _Module(AbstractModule):
@@ -40,19 +29,6 @@ class _Output(AbstractOutputModule):
 class _Processor(AbstractProcessorModule):
     def _run(self, data: models.Data) -> models.Data:
         return data
-
-
-class _BlockingModule:
-    """A linked module whose run blocks until released, so the queue of a link to it fills up."""
-
-    def __init__(self):
-        self.active = True
-        self.running = threading.Event()
-        self.release = threading.Event()
-
-    def run(self, data: models.Data):
-        self.running.set()
-        self.release.wait(timeout=10)
 
 
 class _WatchedEvent(threading.Event):
@@ -112,24 +88,25 @@ class _RecordingProcessor(AbstractProcessorModule):
 
 
 class _GlobalState(unittest.TestCase):
-    """Restores the data layer, the metrics registry and the patched limits after each test."""
+    """Restores the data layer, the metrics registry and the patched limits after each test, which has a pipeline of
+    its own."""
 
     def setUp(self):
         patcher = mock.patch.multiple(config, WARNING_LIMIT=10, STOP_LIMIT=10000, SLOW_WORKER_TIMEOUT=60,
                                       STOP_TIMEOUT=1, START_TIMEOUT=60)
         patcher.start()
         self.addCleanup(patcher.stop)
-        saved = (data_layer.module_data, data_layer.running, data_layer.buffer_instance)
-        self.addCleanup(self._restore, saved)
-        data_layer.module_data = {}
+        saved = data_layer.running
+        self.addCleanup(setattr, data_layer, "running", saved)
         data_layer.running = True
-        data_layer.buffer_instance = None
         metrics_registry.reset()
         self.addCleanup(metrics_registry.reset)
+        self.pipeline = Pipeline()
 
-    @staticmethod
-    def _restore(saved):
-        data_layer.module_data, data_layer.running, data_layer.buffer_instance = saved
+    def put(self, module_id: str, module):
+        """Add a module - or what stands in for one - to the pipeline of the test under an id."""
+        module.pipeline = self.pipeline
+        self.pipeline.modules[module_id] = module
 
     @staticmethod
     def _data(value: int = 1) -> models.Data:
@@ -140,348 +117,207 @@ class _GlobalState(unittest.TestCase):
         return metrics_registry.get(module_id).snapshot()["errors"]["drop_total"]
 
 
-class TestQueueMonitor(_GlobalState):
-    """
-    The monitor decides what the log of a filling queue looks like: every message once, however many
-    threads report the same state, and no repetition while the fill level oscillates around a limit.
-    """
-
-    def setUp(self):
-        super().setUp()
-        self.logger = logging.getLogger("test.queue_monitor")
-        self.monitor = QueueMonitor(logger=self.logger, name="linked module 'target'")
-
-    @staticmethod
-    def _concurrently(call, threads: int = 16):
-        barrier = threading.Barrier(threads)
-
-        def target():
-            barrier.wait()
-            call()
-
-        started = [threading.Thread(target=target) for _ in range(threads)]
-        for thread in started:
-            thread.start()
-        for thread in started:
-            thread.join()
-
-    def test_concurrent_reports_are_logged_once(self):
-        with self.assertLogs(self.logger, level="WARNING") as logs:
-            self._concurrently(lambda: self.monitor.update(size=10))
-            self._concurrently(lambda: self.monitor.record_drop())
-        self.assertEqual(_levels(logs), ["WARNING", "ERROR"])
-
-    def test_warning_limit_hysteresis(self):
-        with self.assertLogs(self.logger, level="INFO") as logs:
-            # Oscillating around the warning limit, but never below half of it.
-            for size in (10, 9, 10, 9, 10, 5, 10):
-                self.monitor.update(size=size)
-            self.monitor.update(size=4)
-            self.monitor.update(size=10)
-        self.assertEqual(_levels(logs), ["WARNING", "INFO", "WARNING"])
-        self.assertEqual(_messages(logs, "WARNING")[0],
-                         "Queue for linked module 'target' is filling up (10/10000 data objects).")
-
-    def test_each_multiple_is_reported_once(self):
-        with self.assertLogs(self.logger, level="WARNING") as logs:
-            for size in (10, 20, 15, 20, 25, 30, 21, 30):
-                self.monitor.update(size=size)
-        self.assertEqual(len(logs.records), 3)
-
-    def test_stop_limit_hysteresis(self):
-        with self.assertLogs(self.logger, level="INFO") as logs:
-            for _ in range(5):
-                self.monitor.record_drop()
-            # Less than 1 % below the stop limit.
-            self.monitor.update(size=9950)
-            self.monitor.record_drop()
-            self.monitor.update(size=9899)
-        self.assertEqual(_levels(logs), ["ERROR", "INFO"])
-        self.assertEqual(_messages(logs, "INFO"), [
-            "Queue for linked module 'target' is back below the stop limit. "
-            "Dropped 6 data object(s) in the meantime."])
-
-    def test_blocked_worker_keeps_the_link_full(self):
-        blocked, idle = object(), object()
-        with self.assertLogs(self.logger, level="INFO") as logs:
-            for _ in range(3):
-                self.monitor.record_drop(key=blocked)
-                self.monitor.update(size=0, key=idle)
-        self.assertEqual(_levels(logs), ["ERROR"])
-
-    def test_slow_workers_of_a_link_warn_once(self):
-        first, second = object(), object()
-        with self.assertLogs(self.logger, level="WARNING") as logs:
-            self.monitor.update_worker(key=first, busy_for=61.0)
-            self.monitor.update_worker(key=second, busy_for=61.0)
-            self.monitor.update_worker(key=first, busy_for=None)
-            self.monitor.update_worker(key=first, busy_for=62.0)  # The second one was not seen idle yet.
-            self.monitor.update_worker(key=first, busy_for=None)
-            self.monitor.update_worker(key=second, busy_for=None)
-            self.monitor.update_worker(key=second, busy_for=1.0)  # Below the threshold.
-            self.monitor.update_worker(key=second, busy_for=61.0)
-        self.assertEqual(len(logs.records), 2)
-
-
 class TestDescribeModule(_GlobalState):
     """
     Log messages about another module name it by its id, its module name and the name the user gave it,
     since the id alone tells the user little.
     """
 
-    @staticmethod
-    def _register(module_id: str, module_name: str, name: str = ""):
-        data_layer.module_data[module_id] = SimpleNamespace(
-            configuration=SimpleNamespace(id=module_id, module_name=module_name, name=name))
+    def _register(self, module_id: str, module_name: str, name: str = ""):
+        self.put(module_id, SimpleNamespace(
+            configuration=SimpleNamespace(id=module_id, module_name=module_name, name=name)))
 
     def test_module_name_and_user_name(self):
         self._register("mu4ckw9ykcfmkdksdg", "inputs.general.user_input_1", name="Line 1")
-        self.assertEqual(describe_module("mu4ckw9ykcfmkdksdg"),
+        self.assertEqual(describe_module("mu4ckw9ykcfmkdksdg", self.pipeline),
                          "'mu4ckw9ykcfmkdksdg' (inputs.general.user_input_1, 'Line 1')")
 
     def test_without_user_name(self):
         self._register("mu4ckw9ykcfmkdksdg", "inputs.general.user_input_1")
-        self.assertEqual(describe_module("mu4ckw9ykcfmkdksdg"),
+        self.assertEqual(describe_module("mu4ckw9ykcfmkdksdg", self.pipeline),
                          "'mu4ckw9ykcfmkdksdg' (inputs.general.user_input_1)")
 
     def test_unknown_module_is_named_by_its_id(self):
-        self.assertEqual(describe_module("missing"), "'missing'")
-        data_layer.module_data["bare"] = SimpleNamespace()
-        self.assertEqual(describe_module("bare"), "'bare'")
-
-    def test_link_is_named_once_its_module_is_registered(self):
-        # The workers of a link are created with the first data object, which may come before the linked
-        # module was added to the data layer.
-        logger = logging.getLogger("test.describe_module")
-        worker = ModuleWorker(configuration_id="source", module_id="target", logger=logger)
-        self.addCleanup(worker.stop, timeout=1)
-        self._register("target", "outputs.test", name="Archive")
-        with self.assertLogs(logger, level="WARNING") as logs:
-            worker.monitor.update_worker(key=worker, busy_for=61.0)
-        self.assertEqual(logs.records[0].getMessage(),
-                         "Worker for linked module 'target' (outputs.test, 'Archive') has been processing for 61.0s "
-                         "(threshold: 60s). Downstream module may be blocked or overloaded.")
+        self.assertEqual(describe_module("missing", self.pipeline), "'missing'")
+        self.put("bare", SimpleNamespace())
+        self.assertEqual(describe_module("bare", self.pipeline), "'bare'")
 
 
 class TestDropsAreRecorded(_GlobalState):
     """
-    Every data object discarded before the module it was meant for could process it counts as a drop
-    of that module - on a link, as well as in the queue of the module itself.
+    Every data object discarded before the module it was meant for could process it counts as a drop of that module:
+    one which did not fit into its inbox, one a newer one replaced in its latest-only inbox, and one still waiting when
+    the module was stopped.
     """
 
     def setUp(self):
         super().setUp()
         config.STOP_LIMIT = 5  # Restored by the patcher.
-        self.logger = logging.getLogger("test.module_worker")
-        self.target = _BlockingModule()
-        self.addCleanup(self.target.release.set)
-        data_layer.module_data["target"] = self.target
-        metrics_registry.register(module_id="target", module_name="outputs.test")
 
-    def _busy_worker(self, forward_latest_data_only: bool = False) -> ModuleWorker:
-        """Returns a worker which is blocked inside the run method of the linked module."""
-        worker = ModuleWorker(configuration_id="source", module_id="target", logger=self.logger,
-                              forward_latest_data_only=forward_latest_data_only)
-        worker.submit(self._data())
-        self.assertTrue(self.target.running.wait(timeout=5), "The worker did not pick up the first data object.")
-        return worker
+    def _without_threads(self, module):
+        """Keeps the module from starting the threads which work off its inbox, so its data stays there."""
+        self.put(module.configuration.id, module)
+        patcher = mock.patch.object(module, "_start_consumers")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return module
 
-    def test_full_link_queue(self):
-        worker = self._busy_worker()
-        with self.assertLogs(self.logger, level="ERROR") as logs:
-            for _ in range(config.STOP_LIMIT + 3):
-                worker.submit(self._data())
-        self.assertEqual(self._drops("target"), 3)
-        self.assertEqual(len(logs.records), 1)
-
-        with self.assertLogs(self.logger, level="WARNING"):
-            # The queue is full, so there is no sentinel: the whole backlog is dropped at the deadline.
-            worker.signal_stop(timeout=0)
-            self.target.release.set()
-            self.assertTrue(worker.join(timeout=5))
-        self.assertEqual(self._drops("target"), 3 + config.STOP_LIMIT)
-
-    def test_backlog_dropped_on_stop_without_the_sentinel(self):
-        worker = self._busy_worker()
-        worker.submit(self._data())
-        worker.submit(self._data())
-        with self.assertLogs(self.logger, level="WARNING") as logs:
-            worker.signal_stop(timeout=0)
-            self.target.release.set()
-            self.assertTrue(worker.join(timeout=5))
-        self.assertEqual(self._drops("target"), 2)
-        self.assertIn("Dropping 2 data object(s)", logs.records[0].getMessage())
-
-    def test_replaced_data_in_latest_only_mode(self):
-        worker = self._busy_worker(forward_latest_data_only=True)
-        for _ in range(3):
-            worker.submit(self._data())  # The first one waits, the other two replace it in turn.
-        self.assertEqual(self._drops("target"), 2)
-        worker.signal_stop(timeout=0)  # Discards the one still waiting.
-        self.target.release.set()
-        self.assertTrue(worker.join(timeout=5))
-        self.assertEqual(self._drops("target"), 3)
-
-    def _assert_full_module_queue(self, module):
-        data_layer.module_data[module.configuration.id] = module
-        # Without a queue worker, nothing works the queue off.
-        with mock.patch.object(module._queue_worker, "start"), self.assertLogs(module.logger, level="ERROR") as logs:
+    def _assert_full_inbox(self, module):
+        self._without_threads(module)
+        with self.assertLogs(module.logger, level="ERROR") as logs:
             for _ in range(config.STOP_LIMIT + 3):
                 module.run(self._data())
         self.assertEqual(self._drops(module.configuration.id), 3)
         self.assertEqual(len(logs.records), 1)
 
-    def test_full_output_queue(self):
-        self._assert_full_module_queue(
-            _Output(SimpleNamespace(id="output", module_name="outputs.test", active=True)))
+    def test_full_output_inbox(self):
+        self._assert_full_inbox(_Output(SimpleNamespace(id="output", module_name="outputs.test", active=True)))
 
-    def test_full_processor_queue(self):
-        self._assert_full_module_queue(
+    def test_full_processor_inbox(self):
+        self._assert_full_inbox(
             _Processor(SimpleNamespace(id="processor", module_name="processors.test", active=True), thread_safe=True))
+
+    def test_replaced_data_in_a_latest_only_inbox(self):
+        module = self._without_threads(_Processor(SimpleNamespace(id="processor", module_name="processors.test",
+                                                                  active=True, latest_data_only=True)))
+        for sender in ("first", "first", "first", "second"):
+            module.run(self._data(), sender=sender)
+        self.assertEqual(self._drops("processor"), 2)
+        self.assertEqual(len(module.inbox), 2)
+
+    def test_data_still_waiting_when_the_module_is_stopped(self):
+        module = self._without_threads(_Processor(SimpleNamespace(id="processor", module_name="processors.test",
+                                                                  active=True)))
+        module.started.set()
+        for value in range(3):
+            module.run(self._data(value))
+        with self.assertLogs(module.logger, level="WARNING") as logs:
+            Pipeline._stop_module(module)
+        self.assertEqual(self._drops("processor"), 3)
+        self.assertIn("Dropping 3 data object(s)", logs.records[-1].getMessage())
 
 
 class TestMetricsBookkeeping(_GlobalState):
 
-    def test_re_registered_module_reports_its_new_queue(self):
-        old_queue, new_queue = queue.Queue(), queue.Queue()
-        new_queue.put(1)
-        first = metrics_registry.register(module_id="module", module_name="outputs.old", queue=old_queue)
-        second = metrics_registry.register(module_id="module", module_name="outputs.new", queue=new_queue)
+    def test_re_registered_module_reports_its_new_inbox(self):
+        old_inbox, new_inbox = [], [self._data()]
+        first = metrics_registry.register(module_id="module", module_name="outputs.old", inbox=old_inbox)
+        second = metrics_registry.register(module_id="module", module_name="outputs.new", inbox=new_inbox)
         self.assertIs(first, second)
         self.assertEqual(second.snapshot()["module_name"], "outputs.new")
         self.assertEqual(second.snapshot()["queue"]["current_depth"], 1)
 
-    def test_no_context_is_stored_for_objects_without_weak_references(self):
-        data_context_map.set(None, _DataContext(pipeline_ts=0.0, source_id="source", link_ts=0.0))
-        self.assertIsNone(data_context_map.get(None))
-
-    def test_only_forwarded_data_ends_a_flow(self):
+    def test_only_data_of_a_flow_ends_one(self):
         module = _Module(SimpleNamespace(id="sink", module_name="processors.test", active=True, links=[]))
-        data_layer.module_data["sink"] = module
+        self.put("sink", module)
 
         module._call_links(self._data())
         self.assertEqual(metrics_registry.snapshot()["flows"], {})
 
-        forwarded = self._data()
-        data_context_map.set(forwarded, _DataContext(pipeline_ts=time.monotonic(), source_id="source",
-                                                     link_ts=time.monotonic(), visited=frozenset({"source"})))
-        module._call_links(forwarded)
+        token = current_flow.set(Flow(source_id="source", started=time.monotonic(), visited=frozenset({"source"})))
+        try:
+            module._call_links(self._data())
+        finally:
+            current_flow.reset(token)
         self.assertEqual(list(metrics_registry.snapshot()["flows"]), ["source->sink"])
+
+    def test_a_module_whose_links_lead_back_into_its_flow_ends_it(self):
+        module = _Module(SimpleNamespace(id="loop", module_name="processors.test", active=True, links=["source"]))
+        self.put("loop", module)
+        self.put("source", SimpleNamespace(active=True, run=lambda data, flow, sender: None))
+
+        token = current_flow.set(Flow(source_id="source", started=time.monotonic(), visited=frozenset({"source"})))
+        try:
+            module._call_links(self._data())
+        finally:
+            current_flow.reset(token)
+        self.assertEqual(list(metrics_registry.snapshot()["flows"]), ["source->loop"])
 
 
 class TestRestartInPlace(_GlobalState):
     """
-    Configuration.start_module restarts an existing module without a new configuration in place: the same
-    instance is stopped, activated again and started. Its link workers and its queue worker have to be back -
-    exactly once, however the restart interleaves with the threads of the previous run.
+    Pipeline.start_module restarts an existing module without a new configuration in place: the same instance is
+    stopped, activated again and started. The threads working off its inbox have to be back - exactly as many as
+    before, however the restart interleaves with the threads of the previous run.
     """
 
-    @staticmethod
-    def _register(module):
-        data_layer.module_data[module.configuration.id] = module
+    def _register(self, module):
+        self.put(module.configuration.id, module)
 
     @staticmethod
     def _reactivate(module):
-        """The part of Configuration.start_module which restarts a stopped module in place."""
+        """The part of Pipeline.start_module which restarts a stopped module in place."""
         module.active = True
-        Configuration._start_module(module)
+        Pipeline._start_module(module)
 
     @staticmethod
     def _threads(name: str) -> list[str]:
-        """Returns the names of the running threads starting with the given name."""
-        return [thread.name for thread in threading.enumerate() if thread.name.startswith(name)]
+        """Returns the names of the running threads with the given name."""
+        return [thread.name for thread in threading.enumerate() if thread.name == name]
 
     @staticmethod
     def _deactivate(module):
-        """Lets the queue worker of the module leave - it is not a daemon thread."""
+        """Lets the threads working off the inbox of the module leave, and waits for them."""
         module.active = False
+        module.inbox.wake()
         for thread in threading.enumerate():
-            if thread.name == f"Queue_Worker_{module.configuration.id}":
+            if thread.name == f"Inbox_{module.configuration.id}":
                 thread.join(timeout=5)
 
-    @staticmethod
-    def _target() -> _Recorder:
-        """Registers a linked module with the id 'target', which records what it receives."""
-        target = _Recorder()
-        data_layer.module_data["target"] = SimpleNamespace(active=True, run=target.record)
-        return target
-
-    def test_link_workers_are_recreated(self):
-        for latest_only in (False, True):
-            with self.subTest(forward_latest_data_only=latest_only):
-                target = self._target()
-                source_id = f"source_{int(latest_only)}"
-                source = _Module(SimpleNamespace(id=source_id, module_name="inputs.test", active=True,
-                                                 links=["target"], worker_count_per_link=2,
-                                                 forward_latest_data_only=latest_only))
-                self._register(source)
-                self.addCleanup(source.stop)
-
-                source._call_links(self._data(1))
-                self.assertTrue(target.wait_for(1))
-                Configuration._stop_module(source)
-                self.assertEqual(self._threads(f"Link_{source_id}_to_"), [])
-
-                self._reactivate(source)
-                source._call_links(self._data(2))
-                self.assertTrue(target.wait_for(2), "Nothing was forwarded after the restart.")
-                self.assertEqual(target.values, [1, 2])
-                self.assertEqual(len(self._threads(f"Link_{source_id}_to_")), 2)
-
-    def test_module_stopped_meanwhile_gets_no_link_workers(self):
-        target = self._target()
-        source = _Module(SimpleNamespace(id="source", module_name="inputs.test", active=True, links=["target"]))
-        self._register(source)
-        self.addCleanup(source.stop)
-        source._call_links(self._data(1))
-        self.assertTrue(target.wait_for(1))
-
-        get = data_context_map.get
-
-        def stop_meanwhile(data):
-            # _call_links looks up the context after checking that the module is active, so this is a stop
-            # routine overtaking it right before it takes the lock to create the missing workers.
-            source.active = False
-            source.stop()
-            return get(data)
-
-        with mock.patch.object(data_context_map, "get", side_effect=stop_meanwhile):
-            source._call_links(self._data(2))
-        self.assertEqual(self._threads("Link_source_to_"), [])
-
-    def test_queue_worker_is_restarted_once(self):
+    def test_the_threads_of_the_inbox_are_restarted_once(self):
         for cls in (_RecordingOutput, _RecordingProcessor):
-            for old_worker_left in (True, False):
-                with self.subTest(module=cls.__name__, old_worker_left=old_worker_left):
-                    module_id = f"{cls.__name__}_{int(old_worker_left)}"
+            for old_thread_left in (True, False):
+                with self.subTest(module=cls.__name__, old_thread_left=old_thread_left):
+                    module_id = f"{cls.__name__}_{int(old_thread_left)}"
                     module = cls(SimpleNamespace(id=module_id, module_name="test.module", active=True, links=[]))
                     self._register(module)
                     self.addCleanup(self._deactivate, module)
                     module.started.set()
                     module.run(self._data(1))
                     self.assertTrue(module.recorder.wait_for(1))
-                    old_worker = module._queue_worker._thread
+                    (old_thread,) = module._consumers
 
-                    if old_worker_left:
-                        Configuration._stop_module(module)
-                        old_worker.join(timeout=5)
-                        self.assertFalse(old_worker.is_alive(), "The queue worker did not leave after the stop.")
+                    if old_thread_left:
+                        Pipeline._stop_module(module)
+                        old_thread.join(timeout=5)
+                        self.assertFalse(old_thread.is_alive(), "The thread did not leave after the stop.")
                         self._reactivate(module)
                     else:
-                        # Keeps the queue worker from noticing the stop before the module is active again.
-                        with module._queue_worker._lock:
-                            Configuration._stop_module(module)
+                        # Keeps the thread from noticing the stop before the module is active again.
+                        with module._consumers_lock:
+                            Pipeline._stop_module(module)
                             module.active = True
-                        Configuration._start_module(module)
+                        Pipeline._start_module(module)
 
                     module.run(self._data(2))
                     self.assertTrue(module.recorder.wait_for(2), "Nothing was processed after the restart.")
                     self.assertEqual(module.recorder.values, [1, 2])
-                    self.assertEqual(self._threads(f"Queue_Worker_{module_id}"), [f"Queue_Worker_{module_id}"])
-                    # A queue worker which did not notice the stop carries on, no second one is started.
-                    self.assertEqual(module._queue_worker._thread is old_worker, not old_worker_left)
+                    self.assertEqual(self._threads(f"Inbox_{module_id}"), [f"Inbox_{module_id}"])
+                    # A thread which did not notice the stop carries on, no second one is started.
+                    self.assertEqual(old_thread in module._consumers, not old_thread_left)
 
-    def test_nothing_is_processed_without_readiness_across_a_stop(self):
+    def test_a_module_gets_its_number_of_threads_back(self):
+        module = _Processor(SimpleNamespace(id="processor", module_name="test.module", active=True, links=[],
+                                            worker_count=2))
+        self._register(module)
+        self.addCleanup(self._deactivate, module)
+        module.started.set()
+        module.run(self._data(1))
+        self.assertEqual(len(self._threads("Inbox_processor")), 2)
+
+        Pipeline._stop_module(module)
+        self.assertTrue(wait_for(lambda: not self._threads("Inbox_processor")))
+        self._reactivate(module)
+        module.run(self._data(2))
+        self.assertEqual(len(self._threads("Inbox_processor")), 2)
+
+    def test_a_module_stopped_meanwhile_gets_no_threads(self):
+        module = _Processor(SimpleNamespace(id="processor", module_name="test.module", active=False, links=[]))
+        self._register(module)
+        module._start_consumers(2)
+        self.assertEqual(module._consumers, {})
+
+    def test_data_waiting_for_readiness_is_dropped_by_a_stop(self):
         for cls in (_RecordingOutput, _RecordingProcessor):
             with self.subTest(module=cls.__name__):
                 module = cls(SimpleNamespace(id=cls.__name__, module_name="test.module", active=True, links=[]))
@@ -489,22 +325,39 @@ class TestRestartInPlace(_GlobalState):
                 self._register(module)
                 self.addCleanup(self._deactivate, module)
                 module.run(self._data(1))  # The module never reported to be ready, so the data waits.
-                worker = module._queue_worker._thread
-                self.assertTrue(module.started.awaited.wait(timeout=5), "The queue worker did not wait for readiness.")
+                (thread,) = module._consumers
+                self.assertTrue(module.started.awaited.wait(timeout=5), "The thread did not wait for readiness.")
 
-                Configuration._stop_module(module)
-                worker.join(timeout=5)
-                self.assertFalse(worker.is_alive(), "The queue worker did not leave after the stop.")
+                with self.assertLogs(module.logger, level="WARNING"):
+                    Pipeline._stop_module(module)
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive(), "The thread did not leave after the stop.")
                 self.assertEqual(module.recorder.values, [], "Data was processed without the module being ready.")
+                self.assertEqual(self._drops(cls.__name__), 1)
 
                 self._reactivate(module)
                 module.run(self._data(2))
-                self.assertTrue(module.recorder.wait_for(2), "Nothing was processed after the restart.")
-                self.assertEqual(module.recorder.values, [1, 2])
+                self.assertTrue(module.recorder.wait_for(1), "Nothing was processed after the restart.")
+                self.assertEqual(module.recorder.values, [2])
+
+    def test_a_ready_module_works_off_its_inbox_before_it_stops(self):
+        module = _RecordingOutput(SimpleNamespace(id="output", module_name="test.module", active=True, links=[]))
+        module.recorder = _Recorder(delay=0.01)
+        self._register(module)
+        self.addCleanup(self._deactivate, module)
+        module.started.set()
+        for value in range(10):
+            module.run(self._data(value))
+
+        Pipeline._stop_module(module)
+
+        self.assertEqual(module.recorder.values, list(range(10)))
+        self.assertEqual(self._drops("output"), 0)
 
     def test_restarts_under_load(self):
-        # Restored by the patcher. Nothing is dropped, so all data has to arrive - and nothing is logged.
+        # Restored by the patcher. Nothing is dropped for being too much, and nothing is logged about it.
         config.STOP_LIMIT = config.WARNING_LIMIT = 1_000_000
+        config.STOP_TIMEOUT = 0.05
         for cls in (_RecordingOutput, _RecordingProcessor):
             with self.subTest(module=cls.__name__):
                 module = cls(SimpleNamespace(id=cls.__name__, module_name="test.module", active=True, links=[]))
@@ -524,9 +377,13 @@ class TestRestartInPlace(_GlobalState):
                 producers = [threading.Thread(target=produce, args=(index * 1_000_000,)) for index in range(3)]
                 for producer in producers:
                     producer.start()
+                # A stop drops what the module could not work off in time, and says so.
+                quiet = mock.patch.object(module.logger, "warning")
+                quiet.start()
+                self.addCleanup(quiet.stop)
                 try:
                     for _ in range(25):
-                        Configuration._stop_module(module)
+                        Pipeline._stop_module(module)
                         time.sleep(random.uniform(0, 0.005))
                         self._reactivate(module)
                         time.sleep(random.uniform(0, 0.005))
@@ -535,11 +392,16 @@ class TestRestartInPlace(_GlobalState):
                     for producer in producers:
                         producer.join()
 
-                # Data accepted just before a stop waits for the next data object after the restart.
+                # Data put into the inbox right after a stop waits for the next data object after the restart.
                 module.run(self._data(-1))
-                received = metrics_registry.get(module.configuration.id).snapshot()["throughput"]["received_total"]
-                self.assertTrue(module.recorder.wait_for(received, timeout=20),
-                                f"Only {len(module.recorder.values)} of {received} data objects were processed.")
-                self.assertEqual(len(module.recorder.values), received)
-                self.assertEqual(len(set(module.recorder.values)), received, "A data object was processed twice.")
-                self.assertEqual(module.recorder.max_overlap, 1, "Two queue workers processed data at once.")
+                metrics = metrics_registry.get(module.configuration.id)
+
+                def settled() -> bool:
+                    snapshot = metrics.snapshot()
+                    return (len(module.recorder.values) + snapshot["errors"]["drop_total"]
+                            == snapshot["throughput"]["received_total"])
+
+                self.assertTrue(wait_for(settled, timeout=20), "A data object was neither processed nor dropped.")
+                self.assertEqual(len(set(module.recorder.values)), len(module.recorder.values),
+                                 "A data object was processed twice.")
+                self.assertEqual(module.recorder.max_overlap, 1, "Two threads processed data at once.")

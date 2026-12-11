@@ -45,7 +45,7 @@ class TestVerifyTaskSignature(unittest.TestCase):
 
     The signature says the hub wrote the instruction. On its own that is not enough: it says
     nothing about *which* app the instruction was for, and nothing about when it was written -
-    so a task captured once used to be a command that could be replayed against that app at
+    so a task captured once would be a command that could be replayed against that app at
     any point afterwards, any number of times.
     """
 

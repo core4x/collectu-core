@@ -2,7 +2,8 @@
 Fixtures shared by the tests.
 
 The app keeps its state in module globals - data_layer, the metrics registry, os.environ - and reads and writes its
-files relative to the directory it was started from, which is src. A test that changes any of it has to put it back,
+files relative to the directory it was started from, which is src. The pipeline is an object of its own: each test
+has a fresh one (see `GlobalStateTestCase.pipeline`). A test that changes any of it has to put it back,
 or every test after it runs against what it left behind. GlobalStateTestCase does that for the globals, and
 AppTestCase additionally runs each test in a directory of its own, laid out like a checkout.
 
@@ -13,7 +14,6 @@ is where it ends. Their data is produced by the test, through `emit`, rather tha
 import collections
 import logging.handlers
 import os
-import queue
 import tempfile
 import threading
 import time
@@ -25,11 +25,13 @@ from unittest import mock
 
 # Internal imports.
 import config
-import configuration as configuration_module
+import configuration_library
 import data_layer
 import models
-from configuration import Configuration
+import pipeline as pipeline_module
+import utils.logging
 from metrics import metrics_registry
+from pipeline import Pipeline
 from modules.base.inputs.base import AbstractInputModule, AbstractTagModule, AbstractVariableModule
 from modules.base.outputs.base import AbstractOutputModule
 from modules.base.processors.base import AbstractProcessorModule
@@ -41,7 +43,7 @@ FAST_TIME = types.SimpleNamespace(time=time.time,
                                   monotonic=time.monotonic,
                                   sleep=lambda seconds: time.sleep(min(seconds, 0.01)))
 """
-Stands in for the time module of configuration.py, so its fixed waits do not add up over hundreds of starts and
+Stands in for the time module of pipeline.py, so its fixed waits do not add up over hundreds of starts and
 stops: the half second the stop routine waits for running pipelines, and the retry interval of a failed start.
 """
 
@@ -79,7 +81,7 @@ def records_reaching_the_app(test: unittest.TestCase, name: str) -> list[logging
     return handler.buffer
 
 
-class Inbox:
+class Received:
     """
     Collects what a module receives, and lets a test wait for it.
     """
@@ -238,11 +240,11 @@ class Collector(AbstractOutputModule):
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
-        self.inbox = Inbox()
+        self.received = Received()
         """What the module stored."""
 
     def _run(self, data: models.Data):
-        self.inbox.append(data)
+        self.received.append(data)
 
 
 class Buffer(AbstractOutputModule):
@@ -297,14 +299,6 @@ def module_config(module_id: str, module_name: str, **parameters) -> dict[str, A
     return {"id": module_id, "module_name": module_name, "version": 1, "panel": "panel-1", **parameters}
 
 
-def instance(module_id: str):
-    """
-    :param module_id: The id of a running module.
-    :returns: The module.
-    """
-    return data_layer.module_data[module_id]
-
-
 def close_store(store):
     """
     Close the file of a store of utils.config_store. The app keeps it open for as long as it runs, while a test has
@@ -321,12 +315,11 @@ class GlobalStateTestCase(unittest.TestCase):
     """
     Puts the global state of the app back after each test.
 
-    What data_layer holds is replaced by empty values for the duration of the test, and the metrics registry and the
-    environment variables are restored.
+    What data_layer holds is replaced by empty values for the duration of the test, and the metrics registry, the
+    latest logs of the modules and the environment variables are restored. Each test has a pipeline of its own.
     """
 
-    _DATA_LAYER: tuple[str, ...] = ("version", "running", "settings", "registered_modules", "configuration",
-                                    "module_data", "buffer_instance", "dashboard_modules", "mothership_data",
+    _DATA_LAYER: tuple[str, ...] = ("version", "running", "settings", "registered_modules", "mothership_data",
                                     "mothership_tasks", "latest_logs", "last_mothership_sending_error_log",
                                     "last_mothership_receiving_error_log")
     """The attributes of data_layer a test may change."""
@@ -343,10 +336,6 @@ class GlobalStateTestCase(unittest.TestCase):
         data_layer.running = True
         data_layer.settings = {}
         data_layer.registered_modules = {}
-        data_layer.configuration = None
-        data_layer.module_data = {}
-        data_layer.buffer_instance = None
-        data_layer.dashboard_modules = []
         data_layer.mothership_data = {}
         data_layer.mothership_tasks = {}
         data_layer.latest_logs = collections.deque(maxlen=config.NUMBER_OF_BUFFERED_LOGS)
@@ -355,6 +344,31 @@ class GlobalStateTestCase(unittest.TestCase):
 
         metrics_registry.reset()
         self.addCleanup(metrics_registry.reset)
+
+        last_logs = mock.patch.dict(utils.logging._last_log_of, clear=True)
+        last_logs.start()
+        self.addCleanup(last_logs.stop)
+
+        self.pipeline: Pipeline = Pipeline()
+        """The pipeline of the test, which runs nothing unless the test starts something in it."""
+
+    def put(self, module_id: str, module):
+        """
+        Add a module - or what stands in for one - to the pipeline of the test, as the pipeline adds those it creates,
+        so the modules find each other.
+
+        :param module_id: The id it is found by.
+        :param module: The module.
+        """
+        module.pipeline = self.pipeline
+        self.pipeline.modules[module_id] = module
+
+    def instance(self, module_id: str):
+        """
+        :param module_id: The id of a module running in the pipeline of the test.
+        :returns: The module.
+        """
+        return self.pipeline.modules[module_id]
 
     @staticmethod
     def _restore_data_layer(saved: dict[str, Any]):
@@ -391,13 +405,6 @@ class GlobalStateTestCase(unittest.TestCase):
         return root
 
 
-class _QueueWorkedOff(BaseException):
-    """
-    Ends the database worker loop of a configuration once its queue is empty. Not an Exception, which the loop
-    would catch and log.
-    """
-
-
 class AppTestCase(GlobalStateTestCase):
     """
     Runs each test in a directory of its own, with the fake modules registered and nothing downloaded from the hub.
@@ -410,47 +417,25 @@ class AppTestCase(GlobalStateTestCase):
         os.environ["AUTO_DOWNLOAD"] = "0"
         os.environ.pop("CONFIG", None)
         data_layer.registered_modules.update(MODULES)
-        patcher = mock.patch.object(configuration_module, "time", FAST_TIME)
+        patcher = mock.patch.object(pipeline_module, "time", FAST_TIME)
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def create_configuration(self) -> Configuration:
+    def create_pipeline(self) -> Pipeline:
         """
-        Create the configuration as main.py does, and stop it when the test ends - which also ends the threads of
-        its modules, some of which are no daemon threads.
+        Create the pipeline of the test as main.py does - with a library of saved configurations - and stop it when the
+        test ends, which also ends the threads of its modules, some of which are no daemon threads.
 
-        Its database worker thread is not started. It would outlive the test, since it runs for as long as the app
-        does, and work_off_database_queue does its job on the test's thread instead.
+        The worker of the library is not started. It would outlive the test, since it runs for as long as the app
+        does, and `ConfigurationLibrary.work_off` does its job on the test's thread instead.
 
-        :returns: The configuration.
+        :returns: The pipeline, which is `self.pipeline` from now on.
         """
-        with mock.patch.object(Configuration, "_database_worker"):
-            configuration = Configuration()
-        self.addCleanup(close_store, configuration.config_db)
-        self.addCleanup(configuration.stop)
-        return configuration
-
-    @staticmethod
-    def work_off_database_queue(configuration: Configuration):
-        """
-        Process the tasks queued for the configuration database on this thread, as the database worker thread does,
-        and return once the queue is empty.
-
-        :param configuration: The configuration whose queue is worked off.
-        """
-        database_queue = configuration.database_queue
-
-        def get(block=True, timeout=None):
-            try:
-                return queue.Queue.get(database_queue, block=False)
-            except queue.Empty:
-                raise _QueueWorkedOff()
-
-        with mock.patch.object(database_queue, "get", side_effect=get):
-            try:
-                Configuration._database_worker(configuration)
-            except _QueueWorkedOff:
-                pass
+        library = configuration_library.ConfigurationLibrary()
+        self.addCleanup(close_store, library.config_db)
+        self.pipeline = Pipeline(library)
+        self.addCleanup(self.pipeline.stop)
+        return self.pipeline
 
     def write_configuration_file(self, filename: str, content: str) -> str:
         """

@@ -180,22 +180,22 @@ class ProcessorModule(Module):
                       category="general",
                       required=False),
         default_factory=list)
-    forward_latest_data_only: bool = field(
-        metadata=dict(description="If true, only the latest data object is forwarded to linked modules. "
-                                  "Pending data is dropped when a newer object arrives. "
-                                  "Has no effect when worker_count_per_link is 0 (spawn mode).",
-                      category="general",
-                      required=False),
-        default=False)
-    worker_count_per_link: int = field(
-        metadata=dict(description="The number of worker threads created for each linked module. "
-                                  "Data objects are distributed between workers in round-robin order. "
-                                  "Higher values can improve throughput but may result in out-of-order processing. "
-                                  "Set to 0 to use spawn mode: a new thread is created for every call instead "
-                                  "of using persistent workers. In this mode, forward_latest_data_only is ignored.",
+    worker_count: int = field(
+        metadata=dict(description="The number of threads processing the data objects passed to this module. "
+                                  "Higher values can improve throughput, but the data may be processed out of order. "
+                                  "Set to 0 to process every data object on a thread of its own. "
+                                  "A module processing one data object at a time uses one thread, whatever is set.",
                       category="general",
                       required=False),
         default=1)
+    latest_data_only: bool = field(
+        metadata=dict(description="If true, only the latest data object of each module linking to this one waits to "
+                                  "be processed: a newer one replaces it, and the replaced one is dropped. "
+                                  "Use it for high-frequency data, where working off a backlog is pointless. "
+                                  "Has no effect when worker_count is 0.",
+                      category="general",
+                      required=False),
+        default=False)
 
 
 @dataclass
@@ -223,22 +223,22 @@ class TagModule(Module):
                       category="general",
                       required=False),
         default_factory=list)
-    forward_latest_data_only: bool = field(
-        metadata=dict(description="If true, only the latest data object is forwarded to linked modules. "
-                                  "Pending data is dropped when a newer object arrives. "
-                                  "Has no effect when worker_count_per_link is 0 (spawn mode).",
-                      category="general",
-                      required=False),
-        default=False)
-    worker_count_per_link: int = field(
-        metadata=dict(description="The number of worker threads created for each linked module. "
-                                  "Data objects are distributed between workers in round-robin order. "
-                                  "Higher values can improve throughput but may result in out-of-order processing. "
-                                  "Set to 0 to use spawn mode: a new thread is created for every call instead "
-                                  "of using persistent workers. In this mode, forward_latest_data_only is ignored.",
+    worker_count: int = field(
+        metadata=dict(description="The number of threads processing the data objects passed to this module. "
+                                  "Higher values can improve throughput, but the data may be processed out of order. "
+                                  "Set to 0 to process every data object on a thread of its own. "
+                                  "A module processing one data object at a time uses one thread, whatever is set.",
                       category="general",
                       required=False),
         default=1)
+    latest_data_only: bool = field(
+        metadata=dict(description="If true, only the latest data object of each module linking to this one waits to "
+                                  "be processed: a newer one replaces it, and the replaced one is dropped. "
+                                  "Use it for high-frequency data, where working off a backlog is pointless. "
+                                  "Has no effect when worker_count is 0.",
+                      category="general",
+                      required=False),
+        default=False)
 
 
 @dataclass
@@ -251,22 +251,6 @@ class VariableModule(Module):
                       category="general",
                       required=False),
         default_factory=list)
-    forward_latest_data_only: bool = field(
-        metadata=dict(description="If true, only the latest data object is forwarded to linked modules. "
-                                  "Pending data is dropped when a newer object arrives. "
-                                  "Has no effect when worker_count_per_link is 0 (spawn mode).",
-                      category="general",
-                      required=False),
-        default=False)
-    worker_count_per_link: int = field(
-        metadata=dict(description="The number of worker threads created for each linked module. "
-                                  "Data objects are distributed between workers in round-robin order. "
-                                  "Higher values can improve throughput but may result in out-of-order processing. "
-                                  "Set to 0 to use spawn mode: a new thread is created for every call instead "
-                                  "of using persistent workers. In this mode, forward_latest_data_only is ignored.",
-                      category="general",
-                      required=False),
-        default=1)
     measurement: str = field(
         metadata=dict(description="The measurement name.",
                       category="basic",
@@ -298,5 +282,12 @@ class OutputModule(Module):
                                   "Module attribute can_be_buffer has to be `True`. "
                                   "Exactly one buffer can be configured.",
                       category="basic",
+                      required=False),
+        default=False)
+    latest_data_only: bool = field(
+        metadata=dict(description="If true, only the latest data object of each module linking to this one waits to "
+                                  "be stored: a newer one replaces it, and the replaced one is dropped. "
+                                  "Use it for high-frequency data, where working off a backlog is pointless.",
+                      category="general",
                       required=False),
         default=False)

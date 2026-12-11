@@ -209,8 +209,8 @@ class TestSettingsFile(GlobalStateTestCase):
 
     def test_a_recreated_container_keeps_its_app_id(self):
         """
-        A new container starts from the settings file of the image, which names no app id. It used to generate a new
-        one, and the app registered at the hub a second time.
+        A new container starts from the settings file of the image, which names no app id. A new one would register
+        the app at the hub a second time.
         """
         self._write_settings()
         utils.initialization.load_and_process_settings_file()

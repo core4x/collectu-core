@@ -13,6 +13,9 @@ import config
 import data_layer
 import models
 
+_last_log_of: dict[str, models.Data] = {}
+"""The last stored log of each module, with its id as key (see `last_log_of`)."""
+
 
 class TracebackInfoFilter(logging.Filter):
     """
@@ -91,13 +94,33 @@ class LoggingTrigger(logging.Handler):
                 # Add the stacktrace.
                 log_object.fields["stacktrace"] = str(record.exc_text)
 
-            # Store the log message in the according module entry of the data layer if it already exists.
-            module = data_layer.module_data.get(str(record.name.rsplit('.')[-1]), None)
-            if module is not None:
-                module.latest_log = log_object
+            # A module logs under its id, so this is the last log of the module of that id.
+            _last_log_of[str(record.name.rsplit('.')[-1])] = log_object
 
             # Store the latest logs in the manager list.
             data_layer.latest_logs.append(log_object)
+            data_layer.latest_logs_changes.changed()
+
+
+def last_log_of(name: str) -> Optional[models.Data]:
+    """
+    The last log stored for a module.
+
+    :param name: The id of the module, which is the last part of the name of its logger.
+
+    :returns: The log, or None if it has logged nothing stored since it was created.
+    """
+    return _last_log_of.get(name)
+
+
+def forget(*names: str):
+    """
+    Forget the last log of modules, which are removed or created anew.
+
+    :param names: The ids of the modules.
+    """
+    for name in names:
+        _last_log_of.pop(name, None)
 
 
 def start(logger: logging.Logger):
