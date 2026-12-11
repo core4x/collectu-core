@@ -83,6 +83,20 @@ def parse_configuration(content: str) -> Any:
     return _join_surrogates(yaml.load(stream=content, Loader=yaml.FullLoader))
 
 
+def registered_name(module_name: str) -> str:
+    """
+    The name a module is registered by (see `data_layer.registered_modules`), however its case is written.
+
+    :param module_name: The module name, as a configuration gives it.
+    :returns: The registered name - the given one if it is registered as it is - or the name in lower case for a
+        module which is not installed, which is how the hub names it.
+    """
+    if module_name in data_layer.registered_modules:
+        return module_name
+    lowered = module_name.lower()
+    return next((name for name in list(data_layer.registered_modules) if name.lower() == lowered), lowered)
+
+
 def deserialize(cls, data: dict):
     """
     Deserializes the given data using the dataclass model.
@@ -143,7 +157,13 @@ def validate(content: str, downloads: list[dict] | None = None) -> tuple[list, l
                 if not module_configuration.get("panel"):
                     module_configuration["panel"] = models.Module.panel
                 # Get the correct dataclass in accordance to the module_name.
-                module_name = module_configuration.get("module_name").lower()
+                if not isinstance(module_configuration.get("module_name"), str):
+                    errors[module_configuration.get("id", "-")].append("The module has no module_name.")
+                    continue
+                module_name = registered_name(module_configuration["module_name"])
+                # Written into the configuration as the module is registered, so the pipeline creates the module by
+                # the very name it was validated with - and does not skip it, when only the case differs.
+                module_configuration["module_name"] = module_name
                 version = module_configuration.get("version", None)
                 module = data_layer.registered_modules.get(module_name, None)
                 not_found = False

@@ -177,6 +177,10 @@ class ConfigurationLibrary:
         - {"task": "update", "id": "id", "configuration": list_of_dicts, "description": "string", "autosave": True/False}
         - {"task": "delete", "id": "id"}
         """
+        self._worker_thread: Optional[threading.Thread] = None
+        """The worker writing the queued changes, once it was started."""
+        self._closing = threading.Event()
+        """Set by `close`: the worker writes what is left and ends."""
 
     @property
     def persistent(self) -> bool:
@@ -209,22 +213,45 @@ class ConfigurationLibrary:
 
     def start(self):
         """
-        Start the worker thread, which writes the queued changes for as long as the app runs.
+        Start the worker thread, which writes the queued changes until the library is closed (see `close`).
         """
-        threading.Thread(target=self._worker, daemon=True, name="Queue_Configuration_Database_Worker").start()
+        self._worker_thread = threading.Thread(target=self._worker, daemon=True,
+                                               name="Queue_Configuration_Database_Worker")
+        self._worker_thread.start()
+
+    def close(self, timeout: float = 10.0):
+        """
+        Write what is still queued, and end the worker. Called once the app is stopped, so the last changes - the
+        autosave of a configuration started just before - are not lost with the worker, a daemon thread.
+
+        :param timeout: The seconds to wait for the worker at most.
+        """
+        self._closing.set()
+        if self._worker_thread is not None:
+            self._worker_thread.join(timeout=timeout)
+            if self._worker_thread.is_alive():
+                logger.warning("Could not write all changes of the configuration library within {0} s."
+                               .format(timeout))
+        else:
+            self.work_off()
 
     def _worker(self):
         """
-        Write the queued changes, for as long as the app runs.
+        Write the queued changes, until the library is closed and nothing is left in the queue - or the app stopped
+        without closing it.
         """
-        while data_layer.running:
+        while True:
             try:
                 # The timeout is needed so we can check if the app should still run.
                 task = self.queue.get(block=True, timeout=1)
             except queue.Empty:
+                if self._closing.is_set() or not data_layer.running:
+                    return
                 continue
-            self.queue.task_done()
-            self._handle(task)
+            try:
+                self._handle(task)
+            finally:
+                self.queue.task_done()
 
     def work_off(self):
         """
@@ -235,8 +262,10 @@ class ConfigurationLibrary:
                 task = self.queue.get_nowait()
             except queue.Empty:
                 return
-            self.queue.task_done()
-            self._handle(task)
+            try:
+                self._handle(task)
+            finally:
+                self.queue.task_done()
 
     def _handle(self, data: dict):
         """

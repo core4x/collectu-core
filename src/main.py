@@ -32,6 +32,7 @@ def exit_handler():
 if __name__ == "__main__":
     exit_code: int = 0
     pipeline = None
+    library = None
     try:
         # Set /src as working directory.
         os.chdir(sys.path[0])
@@ -168,6 +169,9 @@ if __name__ == "__main__":
     finally:
         if pipeline is not None:
             pipeline.stop()
+        if library is not None:
+            # Writes the changes still queued - its worker is a daemon thread, which would end with the app.
+            library.close()
         data_layer.running = False
     # Not part of finally, where it would replace a SystemExit passing through - such as the one of the command line,
     # with 1 for an unknown configuration file or 2 for an invalid option - and with it its exit code.

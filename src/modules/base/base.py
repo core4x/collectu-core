@@ -32,6 +32,16 @@ if TYPE_CHECKING:
 _current_sender: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("current_sender", default=None)
 """The id of the module which passed on the data object the current thread processes. See current_sender."""
 
+current_module: contextvars.ContextVar[Optional["AbstractModule"]] = contextvars.ContextVar("current_module",
+                                                                                           default=None)
+"""
+The module whose code the current thread runs: set while it processes a data object, and by the pipeline around its
+start routine. A context variable is copied along with every call onto an event loop, so an async method sees it too.
+
+How the pipeline tells that a change of it comes from a module (e.g. one adding and removing modules), and refuses it
+once that module was stopped - see `Pipeline._refuse_stopped_caller`.
+"""
+
 
 class DynamicVariableException(Exception):
     """
@@ -289,6 +299,44 @@ class AbstractModule(ABC):
     """Is this module deprecated."""
     third_party_requirements: list[str] = []
     """Define your requirements here."""
+    _active: bool = False
+    _reported_orphan: bool = False
+
+    @property
+    def active(self) -> bool:
+        """
+        Is the module currently active. Not the same as self.configuration.active, which represents the general state!
+        """
+        return self._active
+
+    @active.setter
+    def active(self, value: bool):
+        self._active = bool(value)
+        if self._active:
+            self._deactivated_event().clear()
+        else:
+            self._deactivated_event().set()
+
+    def _deactivated_event(self) -> threading.Event:
+        """
+        :returns: The event which is set while the module is not active, see `_stopped_within`.
+        """
+        deactivated = self.__dict__.get("_deactivated")
+        if deactivated is None:
+            deactivated = self.__dict__["_deactivated"] = threading.Event()
+            if not self._active:
+                deactivated.set()
+        return deactivated
+
+    def _stopped_within(self, seconds: float) -> bool:
+        """
+        Waits until the module is stopped (`active` is set to False), at most the given seconds - a wait which, unlike
+        time.sleep, ends the moment the module is stopped.
+
+        :param seconds: The seconds to wait at most.
+        :returns: True if the module is not active (anymore).
+        """
+        return self._deactivated_event().wait(timeout=seconds)
 
     def __init__(self, configuration):
         self.logger: logging.Logger = logging.getLogger(
@@ -308,9 +356,7 @@ class AbstractModule(ABC):
             self.logger.critical("Could not import required packages: {0}. Please try to install '{1}'."
                                  .format(str(e), ', '.join(map(str, self.third_party_requirements))))
             raise
-        self.active: bool = self.configuration.active
-        """Is the module currently active.
-        Not the same as self.configuration.active, which represents the general state!"""
+        self.active = self.configuration.active
         self.started: threading.Event = threading.Event()
         """Is the module ready to process data.
         Set automatically as soon as the start method returns. Modules whose start method blocks
@@ -612,8 +658,12 @@ class AbstractModule(ABC):
         # into a configuration it no longer belongs to.
         registered = self.pipeline.modules.get(self.configuration.id) if self.pipeline is not None else None
         if registered is None:
-            # The module was removed, or the whole configuration was stopped.
-            self.logger.error(f"Could not find module '{self.configuration.id}' in its pipeline.")
+            # The module was removed, or the whole configuration was stopped. Reported once, not with every data
+            # object such a module keeps passing on.
+            if not self._reported_orphan:
+                self._reported_orphan = True
+                self.logger.error(f"Could not find module '{self.configuration.id}' in its pipeline. "
+                                  f"The data it passes on is dropped.")
             return
         if registered is not self:
             # The module id is registered again, but with a newer instance than this one.
@@ -794,30 +844,33 @@ class AbstractModule(ABC):
                         processed_input_string = processed_input_string.replace(
                             "${" + variable_text + "}", str(value))
 
-            try:
-                # This make strings to lists and dicts, if they are.
-                processed_input_string = ast.literal_eval(processed_input_string)
-            except Exception as e:
-                pass
+            def _literal(value: Any) -> Any:
+                """
+                A text written as a Python literal - a list, a dict, a number - as that literal, anything else as it is.
+                """
+                try:
+                    return ast.literal_eval(value)
+                except Exception:
+                    return value
 
-            # Try to convert to the given data type.
-            successfully_converted: bool = False
+            if not converted_data_types:
+                return _literal(processed_input_string)
+
+            # Try to convert to the given data types, in their order. A text asked for as a text stays as it is: read
+            # as a literal first, the part number '12E5' became '1200000.0', and '0x1F' became '31'.
             for defined_data_type in converted_data_types:
+                value = processed_input_string
+                if defined_data_type is not str and isinstance(value, str):
+                    value = _literal(value)
                 try:
                     if defined_data_type == list:
-                        if not isinstance(processed_input_string, list):
-                            processed_input_string = [processed_input_string]
-                    else:
-                        processed_input_string = defined_data_type(processed_input_string)
-                    successfully_converted = True
-                    break
-                except Exception as e:
+                        return value if isinstance(value, list) else [value]
+                    return defined_data_type(value)
+                except Exception:
                     continue
-            if not successfully_converted and converted_data_types:
-                raise DynamicVariableException(
-                    f"Could not convert dynamic variable '{processed_input_string}' "
-                    f"to one of the given data types: {', '.join(str(x) for x in data_type)}.")
-            return processed_input_string
+            raise DynamicVariableException(
+                f"Could not convert dynamic variable '{processed_input_string}' "
+                f"to one of the given data types: {', '.join(str(x) for x in data_type)}.")
         except DynamicVariableException:
             raise
         except Exception as e:
@@ -1066,6 +1119,7 @@ class AbstractReceivingModule(AbstractModule):
             self._consumers[thread] = time.monotonic()
         flow_token = current_flow.set(flow)
         sender_token = _current_sender.set(sender)
+        module_token = current_module.set(self)
         try:
             self.current_input_data = data
             started = time.monotonic()
@@ -1079,6 +1133,7 @@ class AbstractReceivingModule(AbstractModule):
                               .format(self.kind, self.configuration.module_name, self.configuration.id, str(e)),
                               exc_info=config.EXC_INFO)
         finally:
+            current_module.reset(module_token)
             _current_sender.reset(sender_token)
             current_flow.reset(flow_token)
             if thread is not None:

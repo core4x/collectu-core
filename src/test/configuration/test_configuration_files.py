@@ -15,7 +15,7 @@ import utils.hub_connection
 import configuration_library
 import configuration_validation
 from configuration_library import configuration_files, configuration_path
-from test.helpers import AppTestCase, Collector, Source, module_config, wait_for
+from test.helpers import TIMEOUT, AppTestCase, Collector, Source, module_config, wait_for
 
 # Third party imports.
 import yaml
@@ -517,6 +517,31 @@ class TestConfigurationLibrary(AppTestCase):
         self.assertTrue(entry["valid"])
         self.assertEqual(entry["modules"], 2)
         self.assertEqual(entry["configuration"], PIPELINE)
+
+    def test_closing_writes_what_is_still_queued(self):
+        """
+        The worker is a daemon thread, which ends with the app: what it had not written yet when the app stopped - the
+        autosave of a configuration started just before - was lost.
+        """
+        library = self.pipeline.library
+        library.start()
+        for index in range(5):
+            library.submit({"task": "add", "id": str(index), "configuration": PIPELINE})
+
+        library.close(timeout=TIMEOUT)
+
+        self.assertEqual(len(library.entries()), 5)
+        self.assertFalse(library._worker_thread.is_alive())
+
+    def test_a_change_counts_as_done_once_it_is_written(self):
+        library = self.pipeline.library
+        library.start()
+        self.addCleanup(library.close, TIMEOUT)
+
+        library.submit({"task": "add", "id": "a", "configuration": PIPELINE})
+        library.queue.join()
+
+        self.assertIsNotNone(library.entries(config_id="a"))
 
     def test_an_entry_is_added_with_defaults(self):
         self._queue(task="add", id="a", configuration=PIPELINE)

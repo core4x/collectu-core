@@ -34,6 +34,34 @@ def normalize_union(t):
     return False, ()
 
 
+def _types_of(union_types: tuple) -> tuple[type, ...]:
+    """
+    :param union_types: The types of a union, see `normalize_union`.
+    :returns: The classes a value of the union is an instance of: list for list[str], and None's class for None.
+    """
+    return tuple(t for t in (get_origin(t) or t for t in union_types) if isinstance(t, type))
+
+
+def read_union_text(union_types: tuple, text: str) -> Any:
+    """
+    A text given for a parameter of a union of other types than text as well (e.g. Union[str, int, list]), read as a
+    literal of one of them: '0' is the number 0, and '[1, 2]' a list. Any other text stays a text, and so does every
+    text of a union of text and None alone (Optional[str]): the name '2024' is no number.
+
+    :param union_types: The types of the union, see `normalize_union`.
+    :param text: The text.
+    :returns: The value.
+    """
+    others = tuple(t for t in _types_of(union_types) if t not in (str, type(None)))
+    if not others:
+        return text
+    try:
+        value = ast.literal_eval(text)
+    except Exception:
+        return text
+    return value if isinstance(value, others) else text
+
+
 def convert(data_type: type, value: Any) -> Any:
     """
     Convert a value to a basic data type. Text becomes a bool by what it says rather than with bool(), which makes
@@ -72,6 +100,11 @@ def validate_module(module):
 
     for field in fields(module):
         value = getattr(module, field.name)
+        # A parameter naming an environment variable (e.g. ${env.PASSWORD}) is checked with the value it has now, but
+        # keeps naming it: the module reads it anew each time (see models.Module.__getattribute__), and a secret stays
+        # out of the configuration. Every other parameter is stored as it is converted here, and read as it is stored.
+        stored = getattr(module, "__dict__", {}).get(field.name)
+        store = not (isinstance(stored, str) and "${env." in stored)
 
         # -------------------------
         # Dynamic variable case
@@ -80,7 +113,7 @@ def validate_module(module):
             continue
 
         number_of_errors = len(errors)
-        _validate_field_type(module=module, field=field, value=value, errors=errors)
+        _validate_field_type(module=module, field=field, value=value, errors=errors, store=store)
         if len(errors) > number_of_errors:
             # The type is wrong, so the validation class could not handle the value.
             continue
@@ -89,11 +122,13 @@ def validate_module(module):
         # VALIDATION CLASS
         # -------------------------
         validation_class = field.metadata.get('validate')
-        value = getattr(module, field.name)  # The value may have been converted.
+        if store:
+            value = getattr(module, field.name)  # The value may have been converted.
         if validation_class and value is not None:
             try:
                 validation_class.validate(field_name=field.name, value=value)
-                setattr(module, field.name, validation_class.normalize(value))
+                if store:
+                    setattr(module, field.name, validation_class.normalize(value))
             except ValidationError as e:
                 errors.extend(e.args[0])
             except Exception as e:
@@ -103,7 +138,7 @@ def validate_module(module):
         raise ValidationError(errors)
 
 
-def _validate_field_type(module, field, value: Any, errors: list[str]):
+def _validate_field_type(module, field, value: Any, errors: list[str], store: bool = True):
     """
     Checks the type of the given field value and converts it if possible.
 
@@ -111,6 +146,7 @@ def _validate_field_type(module, field, value: Any, errors: list[str]):
     :param field: The data class field.
     :param value: The current value of the field.
     :param errors: The list of errors, where new errors are appended.
+    :param store: Whether the converted value is stored in the module configuration.
     """
     basic_types = (str, int, float, bool)
     ftype = field.type
@@ -133,7 +169,9 @@ def _validate_field_type(module, field, value: Any, errors: list[str]):
     if ftype in basic_types:
         if not isinstance(value, ftype):
             try:
-                setattr(module, field.name, convert(ftype, value))
+                converted = convert(ftype, value)
+                if store:
+                    setattr(module, field.name, converted)
             except Exception:
                 errors.append(
                     f'Expected field {field.name} to be of type {ftype}. '
@@ -149,7 +187,8 @@ def _validate_field_type(module, field, value: Any, errors: list[str]):
             return
         try:
             parsed = datetime.fromisoformat(value)
-            setattr(module, field.name, parsed)
+            if store:
+                setattr(module, field.name, parsed)
         except Exception:
             errors.append(
                 f'Expected field {field.name} to be a datetime (ISO 8601). '
@@ -185,7 +224,8 @@ def _validate_field_type(module, field, value: Any, errors: list[str]):
                             f'Got {item} of type {type(item)} instead.'
                         )
 
-        setattr(module, field.name, value)
+        if store:
+            setattr(module, field.name, value)
         return
 
     # -------------------------
@@ -209,7 +249,8 @@ def _validate_field_type(module, field, value: Any, errors: list[str]):
                     errors.append(
                         f'Expected value of field {field.name} to be {val_t}, got {type(v)}.'
                     )
-        setattr(module, field.name, newdict)
+        if store:
+            setattr(module, field.name, newdict)
         return
 
     # -------------------------
@@ -228,10 +269,19 @@ def _validate_field_type(module, field, value: Any, errors: list[str]):
     is_union, union_types = normalize_union(ftype)
     if is_union:
         known = [t for t in union_types if t in basic_types]
+        accepted = _types_of(union_types)
 
-        if not any(isinstance(value, t) for t in known):
+        if isinstance(value, str):
+            read = read_union_text(union_types, value)
+            if read is not value:
+                value = read
+                if store:
+                    setattr(module, field.name, value)
+        if not isinstance(value, accepted):
             try:
-                setattr(module, field.name, convert(known[0], value))
+                converted = convert(known[0], value)
+                if store:
+                    setattr(module, field.name, converted)
             except Exception:
                 errors.append(
                     f'Expected field {field.name} to be one of {known}. '
@@ -259,11 +309,27 @@ def validate_configuration(configuration: list[Any]) -> dict[str, list[str]]:
     If no id is available, a '-' is used.
     """
     import data_layer
+    # Imported here: the module classes import the models, which import this.
+    from modules.base.base import AbstractReceivingModule
+    from modules.base.inputs.base import AbstractInputModule
+
+    def _is_kind(module, kind: type) -> bool:
+        """
+        :returns: Whether the class the module is registered with is of the given kind.
+        """
+        module_class = data_layer.registered_modules.get(getattr(module, "module_name", None))
+        return isinstance(module_class, type) and issubclass(module_class, kind)
+
     errors = defaultdict(list)
     """All occurred errors with the module id as key and a list of error messages as strings."""
 
     module_ids: list[str] = [getattr(module, "id", "-") for module in configuration]
     """A list with all configured module ids."""
+
+    modules_by_id: dict[str, Any] = {}
+    """The modules by their id - the first one, should an id be given twice."""
+    for module in configuration:
+        modules_by_id.setdefault(str(getattr(module, "id", "-")), module)
 
     versions = defaultdict(list)
     """All module versions with the module_name as key and the list of versions as integers."""
@@ -316,43 +382,36 @@ def validate_configuration(configuration: list[Any]) -> dict[str, list[str]]:
                             errors[getattr(module, "id", "-")].append(f"The module with the id '{module_id}' of the "
                                                                       f"dynamic variable '{value}' does not exist.")
 
-            # Check if the input_module exists and is of the correct module type (InputModule).
+            # Check if the input_module exists, is an input module, and is the one of the file of this module - which
+            # is what the registered names say: 'inputs.x.client_1' for 'inputs.x.client_1.tag' and '.variable'.
             if field == "input_module":
-                if not str(value) in module_ids:
+                input_module = modules_by_id.get(str(value))
+                if input_module is None:
                     errors[getattr(module, "id", "-")].append(f"The given input_module '{value}' does not exist.")
+                elif not _is_kind(input_module, AbstractInputModule):
+                    errors[getattr(module, "id", "-")].append(f"The given input_module '{value}' is no input module.")
                 else:
-                    input_module = next(
-                        iter([config_module for config_module in configuration if
-                              value == getattr(config_module, "id", "-") and
-                              getattr(config_module, "module_name", "-") ==
-                              getattr(module, 'module_name', 'undefined').removesuffix('.tag').removesuffix('.variable')]), None)
-                    if input_module is None:
+                    family = getattr(module, 'module_name', 'undefined').removesuffix('.tag').removesuffix('.variable')
+                    if getattr(input_module, "module_name", "-") != family:
                         errors[getattr(module, "id", "-")].append(
-                            f"The given input_module {value} should be a "
-                            f"module with the name "
-                            f"{getattr(module, 'module_name', 'undefined').removesuffix('.tag').removesuffix('.variable')}, "
-                            f"but was {next(iter([getattr(config_module, 'module_name', '-') for config_module in configuration if value == getattr(config_module, 'id', '-')]))}.")
+                            f"The given input_module {value} should be a module with the name {family}, "
+                            f"but was {getattr(input_module, 'module_name', '-')}.")
 
-            # Check if the link ids exist and is of the correct module type.
-            # Everything except InputModule and VariableModule is allowed as link.
+            # Check if the link ids exist and is of the correct module type: the class of the module decides, as it
+            # does for the pipeline running it. Only tag, processor and output modules receive data.
             if field == "links":
                 if not isinstance(value, list):
                     errors[getattr(module, "id", "-")].append(f"Links have to be given as list.")
                 else:
                     for module_id in value:
-                        if not str(module_id) in module_ids:
+                        linked_module = modules_by_id.get(str(module_id))
+                        if linked_module is None:
                             errors[getattr(module, "id", "-")].append(f"A linked module with the id '{module_id}' "
                                                                       f"does not exist.")
-                        else:
-                            linked_module = next(
-                                iter([module for module in configuration if module_id == getattr(module, "id", "-")]),
-                                None)
-                            if linked_module is None or \
-                                    (getattr(linked_module, "module_name", "").startswith("inputs.") and
-                                     not getattr(linked_module, "module_name", "").endswith(".tag")):
-                                errors[getattr(module, "id", "-")].append(f"The given link with the id '{module_id}' "
-                                                                          "can not be a link. Input and variable "
-                                                                          "modules have no input port.")
+                        elif not _is_kind(linked_module, AbstractReceivingModule):
+                            errors[getattr(module, "id", "-")].append(f"The given link with the id '{module_id}' "
+                                                                      "can not be a link. Input and variable "
+                                                                      "modules have no input port.")
 
         # Buffer functionality.
         if getattr(module, "is_buffer", False):

@@ -3,6 +3,7 @@ Changes (changes.py): what changes counts its changes, and whoever waits for the
 again and again.
 """
 import asyncio
+import sys
 import threading
 import time
 import unittest
@@ -73,6 +74,33 @@ class TestChanges(unittest.TestCase):
 
         self.assertFalse(event.is_set())
         self.assertFalse(changes.watched)
+
+
+class TestCountingOnManyThreads(unittest.TestCase):
+
+    def test_no_change_is_lost_when_many_threads_count_at_once(self):
+        """
+        Every module counts its data objects in the same Changes. Counted without a lock, a thread interrupted between
+        reading and writing the version wrote its older count back over newer ones.
+        """
+        changes = Changes()
+        threads, per_thread = 8, 20_000
+        previous = sys.getswitchinterval()
+        # Switching threads as often as possible, so an unguarded count would lose changes within this test.
+        sys.setswitchinterval(1e-6)
+        self.addCleanup(sys.setswitchinterval, previous)
+
+        def count():
+            for _ in range(per_thread):
+                changes.changed()
+
+        workers = [threading.Thread(target=count) for _ in range(threads)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+
+        self.assertEqual(changes.version, threads * per_thread)
 
 
 class TestWaitForChange(unittest.TestCase):

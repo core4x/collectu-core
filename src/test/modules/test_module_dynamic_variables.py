@@ -102,6 +102,22 @@ class TestDynamicVariables(GlobalStateTestCase):
         self.assertIs(self._dyn("False", "bool"), False)
         self.assertIs(self._dyn("0", "bool"), False)
 
+    def test_a_text_asked_for_as_a_text_stays_as_it_is(self):
+        """
+        Read as a Python literal first, the part number '12E5' became '1200000.0', '0x1F' became '31' and '1_000'
+        became '1000'.
+        """
+        self.put("part", SimpleNamespace(last_data=models.Data(
+            measurement="part", fields={"number": "12E5", "serial": "0x1F", "lot": "1_000"})))
+        self.assertEqual(self._dyn("${part.number}", "str"), "12E5")
+        self.assertEqual(self._dyn("${part.serial}", "str"), "0x1F")
+        self.assertEqual(self._dyn("lot ${part.lot}", "str"), "lot 1_000")
+        self.assertEqual(self._dyn("1e3", "str"), "1e3")
+        self.assertEqual(self._dyn("${part.number}", ["str", "float"]), "12E5")
+        # Asked for as a number, the text is read as one.
+        self.assertEqual(self._dyn("${part.number}", ["float", "str"]), 1200000.0)
+        self.assertEqual(self._dyn("${part.serial}", "int"), 31)
+
     def test_a_value_becomes_a_list_if_one_is_asked_for(self):
         self.assertEqual(self._dyn("${source.value}", "list"), [7])
         self.assertEqual(self._dyn("[1, 2]", "list"), [1, 2])

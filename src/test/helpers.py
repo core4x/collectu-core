@@ -43,8 +43,9 @@ FAST_TIME = types.SimpleNamespace(time=time.time,
                                   monotonic=time.monotonic,
                                   sleep=lambda seconds: time.sleep(min(seconds, 0.01)))
 """
-Stands in for the time module of pipeline.py, so its fixed waits do not add up over hundreds of starts and
-stops: the half second the stop routine waits for running pipelines, and the retry interval of a failed start.
+Stands in for the time module of pipeline.py, so its fixed waits do not add up over hundreds of starts and stops.
+The retry interval of a failed start is a wait of its own, which ends when the module is stopped - AppTestCase sets
+config.RETRY_INTERVAL to as short a time.
 """
 
 
@@ -420,6 +421,7 @@ class AppTestCase(GlobalStateTestCase):
         patcher = mock.patch.object(pipeline_module, "time", FAST_TIME)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.patch_config(RETRY_INTERVAL=0.01)
 
     def create_pipeline(self) -> Pipeline:
         """

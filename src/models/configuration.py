@@ -2,13 +2,45 @@
 The models are used for the deserialization of the configuration file.
 """
 from dataclasses import dataclass, field, fields
+from typing import Any
 import string
 import os
 import random
 import ast
+import re
 
 # Internal imports.
 import models.validations
+
+_ENVIRONMENT_MARKER: str = "${env."
+"""How a reference to an environment variable begins, e.g. '${env.PLC_HOST}'."""
+
+_ENVIRONMENT_VARIABLE = re.compile(r"\$\{env\.([^}]*)\}")
+"""A reference to an environment variable. The name is everything up to the closing brace."""
+
+
+def _with_environment_variables(text: str, data_type: Any) -> Any:
+    """
+    A text with the environment variables it names replaced by their values, converted to the type of its field.
+
+    A variable which is not set stays as it is, and so does a text which can not be converted.
+
+    :param text: The text.
+    :param data_type: The type of the field, e.g. int.
+    :returns: The value.
+    """
+    resolved = _ENVIRONMENT_VARIABLE.sub(lambda match: os.environ.get(match.group(1), match.group(0)), text)
+    is_union, union_types = models.validations.normalize_union(data_type)
+    try:
+        if data_type is str:
+            return resolved
+        if is_union:
+            return models.validations.read_union_text(union_types, resolved)
+        if data_type in (int, float, bool, list):
+            return models.validations.convert(data_type, resolved)
+        return ast.literal_eval(resolved)
+    except Exception:
+        return resolved
 
 
 @dataclass
@@ -80,94 +112,24 @@ class Module:
 
     def __getattribute__(self, name):
         """
-        Replace all environment variables if attribute is accessed for non-dynamic attributes.
+        Resolve the environment variables (`${env.NAME}`) of a parameter whenever it is read, and convert it to the type
+        of its field - every parameter but a dynamic one, which the module resolves itself (see `AbstractModule._dyn`).
+
+        Everything else is returned as it is stored: the validation of the module (see `__post_init__`) converted it to
+        the type of its field already. It is read for every data object, so that takes no more than looking at it -
+        converting it on every read cost about a hundred times a plain attribute, and converted the parameters a module
+        inherits (`id`, `name`, ...) by what their text looked like: the name '2024' became the number 2024.
+
+        A parameter naming an environment variable keeps naming it (see `validate_module`): it is read anew each time,
+        and a secret given as ${env.PASSWORD} stays out of the configuration.
         """
-        input_value = super().__getattribute__(name)
-        if input_value is None:
-            # A parameter without value stays None. Converted to its type, a text parameter became 'None', so a missing
-            # required one was never reported.
-            return input_value
-        # Get the field metadata.
-        try:
-            dataclass_fields = super().__getattribute__('__dataclass_fields__')
-            field_meta = dataclass_fields.get(name).metadata if name in dataclass_fields else {}
-        except AttributeError:
-            field_meta = {}
-
-        if field_meta.get("dynamic", False):
-            # Do not check dynamic variables. This should be done in the modules themselves.
-            return input_value
-
-        # Get the data type.
-        annotations = getattr(type(self), '__annotations__', {})
-        data_type = annotations.get(name, None)
-
-        # Replace dynamic environment variables.
-        try:
-            extracted_variables: list[str] = []
-            """The extracted dynamic variables as str, without the markers (e.g. 'REST_Test.[0]')."""
-
-            def _extract_variables(input_string_temp: str):
-                """
-                Recursively search for variables in string.
-                """
-                start = input_string_temp.find("${")
-                if start != -1:
-                    end = input_string_temp[start:].find("}")
-                    if end != -1:
-                        end = start + end
-                else:
-                    # No end found.
-                    return
-
-                # Check if the markers were found in the string.
-                if start != -1 and end != -1 and start < end:
-                    result = input_string_temp[start + len("${"):end]
-                elif start != -1 and end == -1:
-                    # Found an incomplete marker.
-                    return
-                else:
-                    # If there are no more markers, we leave this function.
-                    return
-
-                extracted_variables.append(result)
-                new_input_string = input_string_temp.replace("${" + result + "}", '')
-                # Recursively call this function until there are no more dynamic variables.
-                _extract_variables(new_input_string)
-
-            # Make input to string to be safe and extract dynamic variables if there are.
-            _extract_variables(str(input_value))
-
-            processed_input_string = input_value
-            if extracted_variables:
-                for variable_text in extracted_variables:
-                    marker_type = variable_text.split('.', 1)[0]
-                    key = variable_text.split('.', 1)[1]
-
-                    if marker_type == "env":
-                        value = os.getenv(key, None)
-                        if value is not None:
-                            # Replace the input with the value.
-                            processed_input_string = processed_input_string.replace("${" + variable_text + "}",
-                                                                                    str(value))
-
-            input_value = processed_input_string
-            # Try to convert to the given data type.
-            if data_type in [str, int, float, bool, list]:
-                try:
-                    input_value = models.validations.convert(data_type, processed_input_string)
-                except Exception as e:
-                    pass
-            else:
-                # Try to convert to the expected type.
-                try:
-                    input_value = ast.literal_eval(processed_input_string)
-                except Exception as e:
-                    pass
-
-        except Exception as e:
-            pass
-        return input_value
+        value = object.__getattribute__(self, name)
+        if type(value) is not str or _ENVIRONMENT_MARKER not in value:
+            return value
+        field_ = object.__getattribute__(self, "__dataclass_fields__").get(name)
+        if field_ is None or field_.metadata.get("dynamic", False):
+            return value
+        return _with_environment_variables(value, field_.type)
 
 
 @dataclass

@@ -564,10 +564,45 @@ class TestValidateConfiguration(unittest.TestCase):
     """
 
     def setUp(self):
+        from modules.base.inputs.base import AbstractInputModule, AbstractTagModule, AbstractVariableModule
+        from modules.base.outputs.base import AbstractOutputModule
+        from modules.base.processors.base import AbstractProcessorModule
+
         saved = data_layer.registered_modules
         self.addCleanup(setattr, data_layer, "registered_modules", saved)
-        data_layer.registered_modules = {"outputs.test.buffer_1": SimpleNamespace(can_be_buffer=True),
-                                         "outputs.test.collector_1": SimpleNamespace(can_be_buffer=False)}
+        # The class of a module decides its kind, so each name is registered with one.
+        self.kinds = {"input": AbstractInputModule, "tag": AbstractTagModule, "variable": AbstractVariableModule,
+                      "processor": AbstractProcessorModule, "output": AbstractOutputModule}
+        data_layer.registered_modules = {
+            "outputs.test.buffer_1": type("OutputModule", (AbstractOutputModule,), {"can_be_buffer": True}),
+            "outputs.test.collector_1": type("OutputModule", (AbstractOutputModule,), {}),
+            "processors.test.multiplier_1": type("ProcessorModule", (AbstractProcessorModule,), {}),
+            "inputs.test.client_1": type("InputModule", (AbstractInputModule,), {}),
+            "inputs.test.client_1.tag": type("TagModule", (AbstractTagModule,), {}),
+            "inputs.test.client_1.variable": type("VariableModule", (AbstractVariableModule,), {}),
+            "inputs.test.source_1.variable": type("VariableModule", (AbstractVariableModule,), {}),
+            "inputs.test.other_1": type("InputModule", (AbstractInputModule,), {})}
+
+    def test_the_class_of_a_linked_module_decides_whether_it_can_be_linked_to(self):
+        """
+        Not its name: the pipeline runs a module by its class, so a module is checked as it runs.
+        """
+        data_layer.registered_modules["custom.receiver_1"] = type("ProcessorModule", (self.kinds["processor"],), {})
+        data_layer.registered_modules["processors.test.producer_1"] = type("InputModule", (self.kinds["input"],), {})
+        configuration = [_module("source", "inputs.test.source_1.variable", links=["receiver"]),
+                         _module("receiver", "custom.receiver_1", links=["producer"]),
+                         _module("producer", "processors.test.producer_1")]
+
+        errors = models.validations.validate_configuration(configuration)
+
+        self.assertEqual(list(errors), ["receiver"])
+        self.assertIn("The given link with the id 'producer' can not be a link", errors["receiver"][0])
+
+    def test_the_input_module_is_an_input_module(self):
+        errors = models.validations.validate_configuration(
+            [_module("tag", "inputs.test.client_1.tag", input_module="collector"),
+             _module("collector", "outputs.test.collector_1")])
+        self.assertEqual(errors, {"tag": ["The given input_module 'collector' is no input module."]})
 
     def test_a_valid_configuration_has_no_errors(self):
         configuration = [_module("client", "inputs.test.client_1"),
@@ -631,7 +666,7 @@ class TestValidateConfiguration(unittest.TestCase):
         errors = models.validations.validate_configuration(
             [_module("client", "inputs.test.client_1", version=1),
              _module("tag", "inputs.test.client_1.tag", input_module="client", version=2)])
-        self.assertEqual(list(errors), ["-"])
+        self.assertEqual(list(errors), ["-"], errors)
         self.assertIn("different versions of a module type (inputs.test.client_1)", errors["-"][0])
 
     def test_a_buffered_module_needs_a_buffer(self):

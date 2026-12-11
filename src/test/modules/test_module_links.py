@@ -134,6 +134,21 @@ class TestCallLinks(GlobalStateTestCase):
             source._call_links(_data(1))
         self.assertEqual(target.received, [])
 
+    def test_a_module_which_was_removed_is_reported_once(self):
+        """
+        Such a module is stuck in a loop of its own, so it went on passing data on: an error for every data object.
+        """
+        self._target()
+        source = self._source()
+        del self.pipeline.modules["source"]
+
+        with self.assertLogs(source.logger, level="ERROR") as logs:
+            for value in range(5):
+                source._call_links(_data(value))
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("Could not find module 'source' in its pipeline.", logs.output[0])
+
     def test_a_module_replaced_by_a_newer_instance_forwards_nothing(self):
         target = self._target()
         source = self._source()

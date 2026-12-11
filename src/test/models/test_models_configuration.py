@@ -5,6 +5,7 @@ environment variables they resolve.
 import os
 import unittest
 from dataclasses import dataclass, field
+from typing import Optional, Union
 from unittest import mock
 
 # Internal imports.
@@ -42,6 +43,21 @@ class _Configuration(models.ProcessorModule):
                       required=False,
                       dynamic=True),
         default="${local.measurement}")
+
+
+@dataclass
+class _Union(models.ProcessorModule):
+    """
+    The configuration of a module with parameters of a union of types.
+    """
+    default_value: Union[str, bool, int, float, list] = field(
+        metadata=dict(description="The default value.",
+                      required=False),
+        default=0)
+    label: Optional[str] = field(
+        metadata=dict(description="The label.",
+                      required=False),
+        default=None)
 
 
 def _module(**parameters) -> _Configuration:
@@ -178,6 +194,50 @@ class TestValidation(unittest.TestCase):
                 self.assertIn(f"Expected field {parameter} to be of type <class 'bool'>", raised.exception.args[0][0])
 
 
+class TestReadingParameters(unittest.TestCase):
+    """
+    A parameter is read as validation stored it, with the type of its field - the parameters every module inherits
+    (id, name, ...) as well as its own.
+    """
+
+    def test_an_inherited_text_parameter_stays_a_text(self):
+        """
+        They were converted by what their text looked like when read: the name '2024' became the number 2024, and the
+        id '123' the number 123, which no link found.
+        """
+        module = _module(id="123", name="2024", description="[1, 2]", panel="1e3")
+        self.assertEqual((module.id, module.name, module.description, module.panel), ("123", "2024", "[1, 2]", "1e3"))
+
+    def test_an_inherited_number_is_stored_as_one(self):
+        module = _module(start_priority="5", worker_count="3", x="12")
+        self.assertEqual((module.start_priority, module.worker_count, module.x), (5, 3, 12))
+        self.assertEqual((module.__dict__["start_priority"], module.__dict__["worker_count"]), (5, 3))
+
+    def test_a_parameter_is_stored_with_the_type_of_its_field(self):
+        module = _module(port="502", timeout="2.5", secure="true", nodes="['a', 'b']")
+        self.assertEqual({name: module.__dict__[name] for name in ("port", "timeout", "secure", "nodes")},
+                         {"port": 502, "timeout": 2.5, "secure": True, "nodes": ["a", "b"]})
+
+    def test_a_text_for_a_union_with_other_types_is_read_as_one_of_them(self):
+        """
+        The OPC UA server creates a variable of the type of its default value: '0' has to be the number 0.
+        """
+        for text, expected in (("0", 0), ("1.5", 1.5), ("True", True), ("[1, 2]", [1, 2]), ("on", "on"),
+                               ("None", "None"), ("{'a': 1}", "{'a': 1}")):
+            with self.subTest(text=text):
+                module = _Union(id="module", module_name="processors.test.module_1", default_value=text)
+                self.assertEqual(module.default_value, expected)
+                self.assertIs(type(module.default_value), type(expected))
+
+    def test_a_text_for_an_optional_text_stays_a_text(self):
+        module = _Union(id="module", module_name="processors.test.module_1", label="2024")
+        self.assertEqual(module.label, "2024")
+
+    def test_a_list_parameter_is_the_stored_list(self):
+        module = _module(links=["a", "b"])
+        self.assertIs(module.links, module.__dict__["links"])
+
+
 class TestEnvironmentVariables(unittest.TestCase):
     """
     '${env.NAME}' in a parameter is replaced by that environment variable whenever the parameter is read, which keeps
@@ -205,6 +265,11 @@ class TestEnvironmentVariables(unittest.TestCase):
                 self.assertIs(_module(secure="${env.COLLECTU_TEST_ENABLED}").secure, expected)
                 self.assertIs(_module(active="${env.COLLECTU_TEST_ENABLED}").active, expected)
 
+    def test_a_variable_for_a_union_is_read_as_one_of_its_types(self):
+        module = _Union(id="module", module_name="processors.test.module_1",
+                        default_value="${env.COLLECTU_TEST_PORT}", label="${env.COLLECTU_TEST_PORT}")
+        self.assertEqual((module.default_value, module.label), (502, "502"))
+
     def test_variables_inside_a_text_are_replaced(self):
         module = _module(host="opc.tcp://${env.COLLECTU_TEST_HOST}:${env.COLLECTU_TEST_PORT}")
         self.assertEqual(module.host, "opc.tcp://10.0.0.1:502")
@@ -213,6 +278,21 @@ class TestEnvironmentVariables(unittest.TestCase):
         module = _module(host="${env.COLLECTU_TEST_HOST}")
         os.environ["COLLECTU_TEST_HOST"] = "10.0.0.2"
         self.assertEqual(module.host, "10.0.0.2")
+
+    def test_the_configuration_keeps_naming_the_variable(self):
+        """
+        The value is read, but not stored: a secret given as ${env.PASSWORD} stays out of the configuration the api
+        shows, also for a parameter whose value is converted.
+        """
+        module = _module(host="${env.COLLECTU_TEST_HOST}", port="${env.COLLECTU_TEST_PORT}")
+        self.assertEqual((module.host, module.port), ("10.0.0.1", 502))
+        self.assertEqual((module.__dict__["host"], module.__dict__["port"]),
+                         ("${env.COLLECTU_TEST_HOST}", "${env.COLLECTU_TEST_PORT}"))
+
+    def test_a_variable_which_is_no_number_is_reported(self):
+        os.environ["COLLECTU_TEST_PORT"] = "none"
+        with self.assertRaises(ValidationError):
+            _module(port="${env.COLLECTU_TEST_PORT}")
 
     def test_an_unset_variable_is_left_as_it_is(self):
         self.assertEqual(_module(host="${env.COLLECTU_TEST_UNSET}").host, "${env.COLLECTU_TEST_UNSET}")

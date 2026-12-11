@@ -344,6 +344,30 @@ class TestStartAndStopModule(AppTestCase):
         self.assertTrue(collector.received.wait_for(1))
         self.assertEqual(collector.received.items[0].tags, {"host": "plc-8"})
 
+    def test_a_module_restarted_with_a_new_configuration_keeps_its_place(self):
+        """
+        It was moved to the end of the configuration, so the next save reordered the file.
+        """
+        self._load()
+
+        self.pipeline.start_module(module_config=module_config("source", "inputs.test.source_1.variable",
+                                                               name="renamed", links=["collector"]))
+
+        self.assertEqual([module["id"] for module in self.pipeline.configuration_dict],
+                         ["client", "source", "collector"])
+
+    def test_restarting_a_stopped_module_keeps_the_version_of_the_configuration(self):
+        """
+        The configuration is unchanged, so the hub is not told about a new version.
+        """
+        self._load()
+        self.pipeline.stop_module("collector")
+        version = self.pipeline.version
+
+        self.assertEqual(self.pipeline.start_module(module_id="collector"), {})
+
+        self.assertEqual(self.pipeline.version, version)
+
     def test_the_given_id_wins_over_the_one_in_the_configuration(self):
         self._load()
         changed = module_config("whatever", "outputs.test.collector_1", name="renamed")
@@ -352,6 +376,7 @@ class TestStartAndStopModule(AppTestCase):
 
         self.assertEqual(self.instance("collector").configuration.name, "renamed")
         self.assertNotIn("whatever", self.pipeline.modules)
+        self.assertEqual(changed["id"], "whatever", "The configuration of the caller was changed.")
 
     def test_a_new_module_is_added_and_started(self):
         self._load()
@@ -853,6 +878,182 @@ class TestLeakedThreads(GlobalStateTestCase):
 
     def test_nothing_is_reported_without_a_leaked_thread(self):
         self.assertEqual(Pipeline._report_leaked_threads(module_ids=["m1"], timeout=3), [])
+
+
+class TestRetryOfAFailingStart(AppTestCase):
+
+    def test_a_module_stopped_while_its_start_is_retried_ends_at_once(self):
+        """
+        The retry slept its interval out, so its thread outlived the stop and was reported as leaked.
+        """
+        self.patch_config(RETRY_INTERVAL=TIMEOUT * 4)
+
+        class Refused(Client):
+            def start(self):
+                super().start()
+                raise ConnectionError("Connection refused.")
+
+        data_layer.registered_modules["inputs.test.client_1"] = Refused
+        pipeline = self.create_pipeline()
+        with self.assertLogs("collectu.pipeline", level="ERROR"):
+            pipeline.load(json.dumps([module_config("client", "inputs.test.client_1")]))
+            client = self.instance("client")
+            self.assertTrue(wait_for(lambda: client.start_error == "Connection refused."))
+
+        started = time.monotonic()
+        with self.assertNoLogs("collectu.pipeline", level="WARNING"):
+            self.assertEqual(pipeline.stop_module("client"), {})
+            self.assertTrue(wait_for(lambda: not Pipeline._alive_module_threads(["client"])))
+
+        self.assertLess(time.monotonic() - started, TIMEOUT)
+        self.assertEqual(client.start_calls, 1)
+
+    def test_a_module_stopped_while_its_start_is_retried_can_be_started_again_at_once(self):
+        """
+        Its start routine slept the retry interval out, so starting it again was refused: it was still running.
+        """
+        self.patch_config(RETRY_INTERVAL=TIMEOUT * 4)
+        reachable = threading.Event()
+        self.addCleanup(reachable.set)
+
+        class Refused(Client):
+            def start(self):
+                super().start()
+                if not reachable.is_set():
+                    raise ConnectionError("Connection refused.")
+
+        data_layer.registered_modules["inputs.test.client_1"] = Refused
+        pipeline = self.create_pipeline()
+        with self.assertLogs("collectu.pipeline", level="ERROR"):
+            pipeline.load(json.dumps([module_config("client", "inputs.test.client_1")]))
+            client = self.instance("client")
+            self.assertTrue(wait_for(lambda: client.start_error == "Connection refused."))
+        reachable.set()
+
+        self.assertEqual(pipeline.stop_module("client"), {})
+        self.assertEqual(pipeline.start_module(module_id="client"), {})
+
+        self.assertTrue(wait_for(client.started.is_set))
+        self.assertEqual(client.start_calls, 2)
+
+
+class TestChangesByModules(AppTestCase):
+    """
+    A module may change the pipeline it runs in (e.g. add or remove modules), from its start routine or while it
+    handles data. The pipeline takes one change at a time, and none from a module which was stopped.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.create_pipeline()
+        data_layer.registered_modules["outputs.test.manager_1"] = Collector
+        self.assertEqual(self.pipeline.load(json.dumps(
+            [module_config("source", "inputs.test.source_1.variable", links=["manager"]),
+             module_config("manager", "outputs.test.manager_1")])), {})
+
+    def _manager(self, action):
+        """
+        Register an output module which does something with the pipeline for every data object it receives.
+        """
+        pipeline = self.pipeline
+        results = []
+
+        class Manager(Collector):
+            def _run(self, data: models.Data):
+                results.append(action(pipeline))
+                super()._run(data)
+
+        data_layer.registered_modules["outputs.test.manager_1"] = Manager
+        return results
+
+    def test_a_running_module_changes_the_pipeline(self):
+        results = self._manager(lambda pipeline: pipeline.add_modules(
+            json.dumps([module_config("added", "outputs.test.collector_1")])))
+        self.pipeline.restart()
+
+        self.instance("source").emit(value=1)
+
+        self.assertTrue(wait_for(lambda: results))
+        self.assertEqual(results, [{}])
+        self.assertIn("added", self.pipeline.modules)
+
+    def test_a_stopped_module_can_no_longer_change_the_pipeline(self):
+        """
+        Its inbox works off what it had received, after the module was stopped or replaced: it removed or re-added
+        modules of the configuration which had replaced it.
+        """
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def add_later(pipeline):
+            entered.set()
+            release.wait(TIMEOUT)
+            return pipeline.add_modules(json.dumps([module_config("added", "outputs.test.collector_1")]))
+
+        results = self._manager(add_later)
+        self.pipeline.restart()
+        self.instance("source").emit(value=1)
+        self.assertTrue(entered.wait(TIMEOUT))
+        # The stop waits a share of this for the data object the module is busy with.
+        self.patch_config(STOP_TIMEOUT=0.3)
+
+        with self.assertLogs("collectu.pipeline", level="WARNING") as logs:
+            self.pipeline.stop_module("manager")
+            release.set()
+            self.assertTrue(wait_for(lambda: results))
+
+        self.assertEqual(results, [{"manager": ["The module was stopped, so it can no longer change the pipeline."]}])
+        self.assertNotIn("added", self.pipeline.modules)
+        self.assertIn("Module 'manager' was stopped, so it can no longer change the pipeline.", "\n".join(logs.output))
+
+    def test_changes_from_several_threads_are_taken_one_at_a_time(self):
+        """
+        The api, the hub and modules change the pipeline from threads of their own. Without a lock, the version of
+        the configuration was counted from a stale value, and modules of one change were dropped by another.
+        """
+        errors = []
+
+        def add(index: int):
+            errors.append(self.pipeline.add_modules(json.dumps([module_config(f"added_{index}", "outputs.test.collector_1")])))
+
+        threads = [threading.Thread(target=add, args=(index,)) for index in range(6)]
+        version = self.pipeline.version
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(TIMEOUT)
+
+        self.assertEqual(errors, [{}] * 6)
+        self.assertEqual({f"added_{index}" for index in range(6)} - set(self.pipeline.modules), set())
+        self.assertEqual(len(self.pipeline.configuration_dict), 8)
+        self.assertEqual(self.pipeline.version, version + 6)
+
+
+class TestModulesWhichAreNotStarted(AppTestCase):
+
+    def test_a_module_name_in_another_case_is_started(self):
+        """
+        The validation found the module whatever the case of its name, but the pipeline did not - and skipped it
+        without a word.
+        """
+        pipeline = self.create_pipeline()
+
+        self.assertEqual(pipeline.load(json.dumps([module_config("collector", "Outputs.Test.Collector_1")])), {})
+
+        self.assertIn("collector", pipeline.modules)
+        self.assertEqual(pipeline.configuration_dict[0]["module_name"], "outputs.test.collector_1")
+
+    def test_a_module_which_is_neither_kind_is_reported(self):
+        data_layer.registered_modules["outputs.test.neither_1"] = type(
+            "Neither", (), {"Configuration": models.OutputModule, "version": 1, "can_be_buffer": False,
+                           "deprecated": False})
+        pipeline = self.create_pipeline()
+
+        with self.assertLogs("collectu.pipeline", level="ERROR") as logs:
+            pipeline.load(json.dumps([module_config("neither", "outputs.test.neither_1")]))
+
+        self.assertNotIn("neither", pipeline.modules)
+        self.assertIn("it is neither an input, variable, tag, processor nor output module.", "\n".join(logs.output))
 
 
 class TestStopWithAModuleWhichDoesNotStop(AppTestCase):
