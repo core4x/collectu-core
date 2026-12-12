@@ -8,6 +8,10 @@ from abc import ABC, abstractmethod
 from dataclasses import fields
 import re
 
+MAX_CHOICES = 1000
+"""The most possibilities of a `OneOf` that go into its JSON Schema as `enum`. More would bloat every module description
+they are in, and no editor offers that many in one list. collectu-hub-api has the same limit."""
+
 
 class ValidationError(Exception):
     """
@@ -376,10 +380,10 @@ class OneOf(Validation):
         What the validation adds to the JSON Schema of the type of the parameter. It tells the module editor what is
         accepted, while `validate` stays the check.
 
-        :returns: `enum` with the possibilities, if they are a non-empty list or tuple of str, int, float, bool or
-        None. `case_sensitive` changes nothing. Else nothing.
+        :returns: `enum` with the possibilities, if they are a non-empty list or tuple of at most MAX_CHOICES str, int,
+        float, bool or None. `case_sensitive` changes nothing. Else nothing.
         """
-        if (type(self.possibilities) in (list, tuple) and self.possibilities
+        if (type(self.possibilities) in (list, tuple) and 0 < len(self.possibilities) <= MAX_CHOICES
                 and all(type(possibility) in (str, int, float, bool, type(None)) for possibility in self.possibilities)):
             return {"enum": list(self.possibilities)}
         return {}

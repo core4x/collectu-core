@@ -672,6 +672,13 @@
  {
   "annotation": "int",
   "schema": {
+   "type": "integer"
+  },
+  "validate": "OneOf(MANY)"
+ },
+ {
+  "annotation": "int",
+  "schema": {
    "maximum": 1000,
    "minimum": 0,
    "type": "integer"

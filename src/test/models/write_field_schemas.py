@@ -47,6 +47,7 @@ VALIDATION_CASES = [
     ("list[str]", 'OneOf(["a", "b"])'), ("Optional[str]", 'OneOf(["a", "b"])'), ("int", "OneOf([1, 2, 3])"),
     ("str", "OneOf(OPERATIONS)"), ("str", 'OneOf({"a", "b"})'),
     ("str", "OneOf(list(LEVELS))"), ("str", "OneOf(list(LEVELS.keys()))"), ("str", "OneOf([PREFIX] + list(LEVELS))"),
+    ("int", "OneOf(MANY)"),
     ("int", "Range(min=0, max=1000, exclusive=False)"), ("int", "Range(min=0, max=100)"),
     ("float", "Range(min=0, exclusive=True)"), ("float", "Range(max=1.5, exclusive=False)"),
     ("Union[float, int]", "Range(min=0)"), ("float", "Range()"),
@@ -63,7 +64,7 @@ CASES = TYPE_CASES + VALIDATION_CASES
 NAMESPACE: dict[str, Any] = {
     "Child": Child, "Opaque": Opaque,
     "OPERATIONS": ["add", "sub"], "NAME_PATTERN": "^[a-zA-Z_][a-zA-Z0-9_]{0,39}$",
-    "LEVELS": {"low": 1, "high": 2}, "PREFIX": "none",
+    "LEVELS": {"low": 1, "high": 2}, "PREFIX": "none", "MANY": list(range(1001)),
     "Any": Any, "Dict": Dict, "List": List, "Literal": Literal, "Optional": Optional, "Set": Set, "Union": Union,
     "datetime": datetime, "re": re,
     "OneOf": OneOf, "Range": Range, "Regex": Regex, "NestedListClassValidation": NestedListClassValidation,

@@ -88,6 +88,10 @@ class TestValidationSchema(unittest.TestCase):
             with self.subTest(possibilities=possibilities):
                 self.assertEqual({}, OneOf(possibilities).json_schema())
 
+    def test_one_of_with_more_than_a_thousand_possibilities_has_no_enum(self):
+        self.assertEqual({"enum": list(range(1000))}, OneOf(list(range(1000))).json_schema())
+        self.assertEqual({}, OneOf(list(range(1001))).json_schema())
+
     def test_range(self):
         self.assertEqual({"exclusiveMinimum": 0, "exclusiveMaximum": 10}, Range(min=0, max=10).json_schema())
         self.assertEqual({"minimum": 0, "maximum": 10}, Range(min=0, max=10, exclusive=False).json_schema())
