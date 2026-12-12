@@ -129,6 +129,17 @@ class TestParameterSchema(unittest.TestCase):
             def json_schema(self): raise RuntimeError("no")
         self.assertEqual({"type": "string"}, parameter_schema(str, Failing()))
 
+    def test_a_validation_describing_itself_with_no_dict_adds_nothing(self):
+        class Odd(Validation):
+            def __init__(self, keywords): self.keywords = keywords
+            def validate(self, field_name, value): ...
+            def json_schema(self): return self.keywords
+        for keywords in ('{"enum": ["a"]}', [("enum", ["a"])], 5):
+            with self.subTest(keywords=keywords):
+                self.assertEqual({"type": "string"}, parameter_schema(str, Odd(keywords)))
+                self.assertEqual({"anyOf": [{"type": "string"}, {"type": "null"}]},
+                                 parameter_schema(Union[str, None], Odd(keywords)))
+
 
 class TestContract(unittest.TestCase):
     def test_the_contract_file_is_current(self):
