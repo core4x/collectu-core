@@ -38,6 +38,14 @@ except ImportError:
     # rather than this repository's.
     api_available = False
 
+try:
+    import jsonschema
+
+    jsonschema_available = True
+except ImportError:
+    # Installed with fastmcp, an optional requirement of the interface submodule.
+    jsonschema_available = False
+
 if api_available:
     # Outside the try: a checked out interface without these models is a failure, not a reason to skip.
     from interface.api_v1.routers.schemas import (InputModuleParameters, ModuleDescription, ModuleParameter,
@@ -212,6 +220,37 @@ class TestTypedModules(ModuleApiTestCase):
         self.assertEqual({"InputModule": [{"key": "a", "data_type": "str", "required": False, "category": "basic",
                                            "description": "", "secret": False, "default": None, "dynamic": False}]},
                          entries[0].model_dump(mode="json", by_alias=True))
+
+    def test_input_flavours_of_the_wrong_type_get_the_defaults(self):
+        entries = TypeAdapter(list[ModuleParameterEntry]).validate_python([{"InputModule": "x",
+                                                                            "TagModule": [{"key": "t"}]}])
+        self.assertEqual({"TagModule": [{"key": "t", "data_type": "str", "required": False, "category": "basic",
+                                         "description": "", "secret": False, "default": None, "dynamic": False}]},
+                         entries[0].model_dump(mode="json", by_alias=True))
+
+    def test_input_flavours_allow_no_other_keys(self):
+        """
+        Else a parameter would match the flavours too: they are all optional.
+        """
+        spec = self.client.app.openapi()
+        self.assertIs(False, spec["components"]["schemas"]["InputModuleParameters"]["additionalProperties"])
+
+    @unittest.skipUnless(jsonschema_available, "jsonschema is not installed.")
+    def test_a_parameter_list_matches_its_schema(self):
+        """
+        An mcp client checks what a tool answers against the tool's output schema: each entry of a parameter list must
+        match exactly one of a parameter and an input module's flavours.
+        """
+        adapter = TypeAdapter(list[ModuleParameterEntry])
+        entries = adapter.validate_python([
+            {"key": "plain", "default": 1},
+            {"key": "entries", "parameters": [{"key": "name", "schema": {"type": "string"}}],
+             "schema": {"type": "array", "items": {"type": "object", "additionalProperties": True}}},
+            {"InputModule": [{"key": "a"}], "VariableModule": [{"key": "b", "parameters": [{"key": "c"}]}]}])
+
+        served = adapter.dump_python(entries, mode="json", by_alias=True)
+
+        jsonschema.Draft202012Validator(adapter.json_schema(mode="serialization")).validate(served)
 
 
 class TestSearchHub(ModuleApiTestCase):
