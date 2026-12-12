@@ -544,6 +544,8 @@ def describe_parameters(configuration: type, seen: frozenset[type] = frozenset()
     processor - carries their parameters under `parameters`, described the same way. That is what lets a client offer a
     form for every entry rather than a box to type the entry into as JSON.
 
+    A parameter whose type can be described as JSON schema (see `models.field_schemas`) also carries it under `schema`.
+
     :param configuration: The dataclass to describe.
     :param seen: The dataclasses already being described further up, so a class holding itself ends.
     :returns: The parameter list.
@@ -553,6 +555,9 @@ def describe_parameters(configuration: type, seen: frozenset[type] = frozenset()
         hints = typing.get_type_hints(configuration)
     except Exception:
         hints = {}
+
+    # Imported here, as it imports pydantic, which the start must not.
+    import models.field_schemas
 
     parameter_list = []
     for field_name, field in configuration.__dataclass_fields__.items():
@@ -573,7 +578,11 @@ def describe_parameters(configuration: type, seen: frozenset[type] = frozenset()
                      "secret": field.metadata.get("secret", False),
                      "default": default_value,
                      "dynamic": field.metadata.get('dynamic', False)}
-        nested = nested_dataclass(hints.get(field_name, field.type))
+        annotation = hints.get(field_name, field.type)
+        schema = models.field_schemas.parameter_schema(annotation, field.metadata.get("validate"))
+        if schema is not None:
+            parameter["schema"] = schema
+        nested = nested_dataclass(annotation)
         if nested is not None and nested not in seen:
             parameter["parameters"] = describe_parameters(nested, seen | {nested})
         parameter_list.append(parameter)
@@ -626,7 +635,8 @@ def get_all_modules(inputs: bool = False, outputs: bool = False, processors: boo
       "dynamic": True/False}
 
      A parameter holding dataclasses (e.g. `list[Field]`) also has "parameters": the parameter list of that dataclass,
-     see `describe_parameters`.
+     see `describe_parameters`. A parameter whose type can be described as JSON schema also has "schema": that schema,
+     with what its `validate` contributes (choices, range, pattern).
     """
     described_modules = []
     for module_name, module in data_layer.registered_modules.items():

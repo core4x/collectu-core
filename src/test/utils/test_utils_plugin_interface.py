@@ -17,6 +17,7 @@ import config
 import data_layer
 import modules
 import utils.plugin_interface
+from models.validations import Range
 from test import helpers
 
 try:
@@ -139,6 +140,23 @@ class NestedConfiguration:
     name: str = dataclasses.field(metadata=dict(description="A plain parameter."), default="x")
 
 
+class _Opaque:
+    """
+    A class Pydantic cannot check, so a parameter of this type has no schema.
+    """
+
+
+@dataclasses.dataclass
+class SchemaConfiguration:
+    """
+    A configuration whose parameters have, or have not, a schema.
+    """
+    limit: int = dataclasses.field(
+        metadata=dict(description="The limit.", validate=Range(min=0, max=10, exclusive=False)), default=1)
+    opaque: _Opaque = dataclasses.field(metadata=dict(description="Opaque."), default=None)
+    count: "int" = dataclasses.field(metadata=dict(description="The count."), default=0)
+
+
 class TestRegisterModule(unittest.TestCase):
     """
     A module whose requirements can not be read is reported when it is registered.
@@ -168,6 +186,8 @@ class TestDescribeParameters(unittest.TestCase):
     def setUp(self):
         self.parameters = {parameter["key"]: parameter
                            for parameter in utils.plugin_interface.describe_parameters(NestedConfiguration)}
+        self.schemas = {parameter["key"]: parameter
+                        for parameter in utils.plugin_interface.describe_parameters(SchemaConfiguration)}
 
     def test_a_plain_parameter_has_no_nested_parameters(self):
         self.assertEqual("x", self.parameters["name"]["default"])
@@ -178,7 +198,8 @@ class TestDescribeParameters(unittest.TestCase):
         nested = self.parameters["thresholds"]["parameters"]
         self.assertEqual(["key", "limit"], [parameter["key"] for parameter in nested])
         self.assertEqual({"key": "key", "data_type": "str", "required": True, "category": "basic",
-                          "description": "The key.", "secret": False, "default": None, "dynamic": True}, nested[0])
+                          "description": "The key.", "secret": False, "default": None, "dynamic": True,
+                          "schema": {"type": "string"}}, nested[0])
         self.assertEqual(1.5, nested[1]["default"])
         self.assertEqual("advanced", self.parameters["thresholds"]["category"],
                          "The parameter itself is described as before.")
@@ -186,6 +207,20 @@ class TestDescribeParameters(unittest.TestCase):
     def test_the_dataclass_is_found_inside_optional(self):
         nested = self.parameters["optional_thresholds"]["parameters"]
         self.assertEqual(["key", "limit"], [parameter["key"] for parameter in nested])
+
+    def test_a_parameter_carries_its_schema(self):
+        self.assertEqual({"maximum": 10, "minimum": 0, "type": "integer"}, self.schemas["limit"]["schema"])
+
+    def test_a_parameter_whose_type_cannot_be_described_has_no_schema(self):
+        self.assertNotIn("schema", self.schemas["opaque"])
+
+    def test_the_schema_is_made_from_the_resolved_type(self):
+        self.assertEqual({"type": "integer"}, self.schemas["count"]["schema"])
+
+    def test_a_nested_parameter_carries_its_schema(self):
+        self.assertEqual({"items": {"additionalProperties": True, "type": "object"}, "type": "array"},
+                         self.parameters["thresholds"]["schema"])
+        self.assertEqual({"type": "string"}, self.parameters["thresholds"]["parameters"][0]["schema"])
 
     def test_a_dataclass_holding_itself_ends(self):
         node = self.parameters["nodes"]["parameters"]
@@ -489,7 +524,7 @@ class TestModuleDescriptions(helpers.GlobalStateTestCase):
                       for parameter in self._describe("processors.test.multiplier_1")["parameters"]}
         self.assertEqual(parameters["factor"], {"key": "factor", "data_type": "int", "required": False,
                                                 "category": "basic", "description": "The factor.", "secret": False,
-                                                "default": 2, "dynamic": True})
+                                                "default": 2, "dynamic": True, "schema": {"type": "integer"}})
         self.assertEqual((parameters["links"]["data_type"], parameters["links"]["default"],
                           parameters["links"]["category"]), ("list[str]", [], "general"))
         self.assertTrue(parameters["module_name"]["required"])
