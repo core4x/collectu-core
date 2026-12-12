@@ -1,0 +1,554 @@
+[
+ {
+  "annotation": "str",
+  "schema": {
+   "type": "string"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "int",
+  "schema": {
+   "type": "integer"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "float",
+  "schema": {
+   "type": "number"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "bool",
+  "schema": {
+   "type": "boolean"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Any",
+  "schema": {},
+  "validate": null
+ },
+ {
+  "annotation": "datetime",
+  "schema": {
+   "format": "date-time",
+   "type": "string"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "list",
+  "schema": {
+   "items": {},
+   "type": "array"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "List",
+  "schema": {
+   "items": {},
+   "type": "array"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "dict",
+  "schema": {
+   "additionalProperties": true,
+   "type": "object"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Dict",
+  "schema": {
+   "additionalProperties": true,
+   "type": "object"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "set[str]",
+  "schema": {
+   "items": {
+    "type": "string"
+   },
+   "type": "array",
+   "uniqueItems": true
+  },
+  "validate": null
+ },
+ {
+  "annotation": "list[str]",
+  "schema": {
+   "items": {
+    "type": "string"
+   },
+   "type": "array"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "List[str]",
+  "schema": {
+   "items": {
+    "type": "string"
+   },
+   "type": "array"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "list[int]",
+  "schema": {
+   "items": {
+    "type": "integer"
+   },
+   "type": "array"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "List[float]",
+  "schema": {
+   "items": {
+    "type": "number"
+   },
+   "type": "array"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "list[Any]",
+  "schema": {
+   "items": {},
+   "type": "array"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Dict[str, str]",
+  "schema": {
+   "additionalProperties": {
+    "type": "string"
+   },
+   "type": "object"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "dict[str, str]",
+  "schema": {
+   "additionalProperties": {
+    "type": "string"
+   },
+   "type": "object"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Dict[str, Any]",
+  "schema": {
+   "additionalProperties": true,
+   "type": "object"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "dict[str, Any]",
+  "schema": {
+   "additionalProperties": true,
+   "type": "object"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Dict[str, List[str]]",
+  "schema": {
+   "additionalProperties": {
+    "items": {
+     "type": "string"
+    },
+    "type": "array"
+   },
+   "type": "object"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Dict[str, Union[str, bool, int, float]]",
+  "schema": {
+   "additionalProperties": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "boolean"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "number"
+     }
+    ]
+   },
+   "type": "object"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Dict[str, Union[str, bool, int, float, list]]",
+  "schema": {
+   "additionalProperties": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "boolean"
+     },
+     {
+      "type": "integer"
+     },
+     {
+      "type": "number"
+     },
+     {
+      "items": {},
+      "type": "array"
+     }
+    ]
+   },
+   "type": "object"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Optional[str]",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Optional[int]",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Optional[float]",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "number"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Optional[Any]",
+  "schema": {
+   "anyOf": [
+    {},
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "str | None",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "int | None",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "list[str] | None",
+  "schema": {
+   "anyOf": [
+    {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Union[None, int]",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Union[str, None, int]",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "integer"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Union[float, str]",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "number"
+    },
+    {
+     "type": "string"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Union[float, int]",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "number"
+    },
+    {
+     "type": "integer"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Union[int, Union[str, float]]",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "integer"
+    },
+    {
+     "type": "string"
+    },
+    {
+     "type": "number"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Union[str, float, int, bool, list]",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "number"
+    },
+    {
+     "type": "integer"
+    },
+    {
+     "type": "boolean"
+    },
+    {
+     "items": {},
+     "type": "array"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Union[str, int, float, bool, None]",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "integer"
+    },
+    {
+     "type": "number"
+    },
+    {
+     "type": "boolean"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "str | float | int | bool",
+  "schema": {
+   "anyOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "number"
+    },
+    {
+     "type": "integer"
+    },
+    {
+     "type": "boolean"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Literal[\"a\", \"b\"]",
+  "schema": {
+   "enum": [
+    "a",
+    "b"
+   ],
+   "type": "string"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Child",
+  "schema": {
+   "additionalProperties": true,
+   "type": "object"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "List[Child]",
+  "schema": {
+   "items": {
+    "additionalProperties": true,
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "list[Child]",
+  "schema": {
+   "items": {
+    "additionalProperties": true,
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Optional[List[Child]]",
+  "schema": {
+   "anyOf": [
+    {
+     "items": {
+      "additionalProperties": true,
+      "type": "object"
+     },
+     "type": "array"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": null
+ },
+ {
+  "annotation": "Opaque",
+  "schema": null,
+  "validate": null
+ },
+ {
+  "annotation": "list[Opaque]",
+  "schema": null,
+  "validate": null
+ },
+ {
+  "annotation": "list[tuple[Child, Any]]",
+  "schema": null,
+  "validate": null
+ },
+ {
+  "annotation": "tuple[int, str]",
+  "schema": null,
+  "validate": null
+ }
+]
