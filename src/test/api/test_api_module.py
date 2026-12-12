@@ -158,6 +158,15 @@ class TestTypedModules(ModuleApiTestCase):
                          (parameter.required, parameter.description, parameter.secret, parameter.parameters,
                           parameter.schema_))
 
+    def test_a_schema_it_cannot_read_resets_only_the_schema(self):
+        parameter = ModuleParameter.model_validate({"key": "a", "secret": True,
+                                                    "schema": {"type": "foo", "minimum": 1}})
+        self.assertEqual(("a", True, None), (parameter.key, parameter.secret, parameter.schema_))
+
+    def test_a_nested_parameter_without_a_key_resets_only_the_parameters(self):
+        parameter = ModuleParameter.model_validate({"key": "a", "dynamic": True, "parameters": [{"secret": True}]})
+        self.assertEqual(("a", True, None), (parameter.key, parameter.dynamic, parameter.parameters))
+
     def test_odd_module_metadata_does_not_fail_the_list(self):
         module = ModuleDescription.model_validate(
             {"module_name": "processors.test.odd_1", "module_type": "processor", "version": "3", "public": None,
@@ -169,6 +178,12 @@ class TestTypedModules(ModuleApiTestCase):
                           module.documentation, module.documentation_html, module.deprecated,
                           module.third_party_requirements, module.parameters, module.field_requirements,
                           module.tag_requirements))
+
+    def test_module_metadata_of_the_wrong_type_gets_the_defaults(self):
+        module = ModuleDescription.model_validate({"module_name": "processors.test.odd_1", "module_type": "processor",
+                                                  "author": "Acme", "third_party_requirements": "x",
+                                                  "description": None})
+        self.assertEqual(("Acme", [], ""), (module.author, module.third_party_requirements, module.description))
 
     def test_a_module_with_odd_metadata_is_listed(self):
         class Odd(Multiplier):
