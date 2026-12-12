@@ -318,6 +318,15 @@ class Validation(ABC):
         """
         return value
 
+    def json_schema(self) -> dict:
+        """
+        What the validation adds to the JSON Schema of the type of the parameter. It tells the module editor what is
+        accepted, while `validate` stays the check.
+
+        :returns: The keywords of the schema, none by default.
+        """
+        return {}
+
 
 class OneOf(Validation):
     """
@@ -362,6 +371,19 @@ class OneOf(Validation):
             return [self._spelled(val) for val in value]
         return self._spelled(value)
 
+    def json_schema(self) -> dict:
+        """
+        What the validation adds to the JSON Schema of the type of the parameter. It tells the module editor what is
+        accepted, while `validate` stays the check.
+
+        :returns: `enum` with the possibilities, if they are a non-empty list or tuple of str, int, float, bool or
+        None. `case_sensitive` changes nothing. Else nothing.
+        """
+        if (type(self.possibilities) in (list, tuple) and self.possibilities
+                and all(type(possibility) in (str, int, float, bool, type(None)) for possibility in self.possibilities)):
+            return {"enum": list(self.possibilities)}
+        return {}
+
     def validate(self, field_name: str, value: Any):
         """
         Called by the __post_init__ of the module.
@@ -396,6 +418,22 @@ class Range(Validation):
         self.min = min
         self.max = max
         self.exclusive = exclusive
+
+    def json_schema(self) -> dict:
+        """
+        What the validation adds to the JSON Schema of the type of the parameter. It tells the module editor what is
+        accepted, while `validate` stays the check.
+
+        :returns: `exclusiveMinimum` and `exclusiveMaximum` if exclusive, else `minimum` and `maximum`. A limit is
+        added only if it is an int or a float.
+        """
+        low, high = (("exclusiveMinimum", "exclusiveMaximum") if self.exclusive else ("minimum", "maximum"))
+        keywords = {}
+        if type(self.min) in (int, float):
+            keywords[low] = self.min
+        if type(self.max) in (int, float):
+            keywords[high] = self.max
+        return keywords
 
     def validate(self, field_name: str, value: Union[int, float]):
         """
@@ -454,6 +492,20 @@ class Regex(Validation):
     def __init__(self, regex: Union[str, bytes, Pattern], flags=0, error: Optional[str] = None):
         self.regex = (re.compile(regex, flags) if isinstance(regex, (str, bytes)) else regex)
         self.error = error or "{input} does not match expected pattern {regex}."
+
+    def json_schema(self) -> dict:
+        """
+        What the validation adds to the JSON Schema of the type of the parameter. It tells the module editor what is
+        accepted, while `validate` stays the check.
+
+        :returns: `pattern`, if the pattern is a str whose flags are only re.UNICODE. Flags such as re.IGNORECASE, an
+        inline `(?i)` and bytes patterns can not be put into a JSON Schema pattern. `re.match` anchors at the start,
+        so a pattern not starting with `^` is wrapped to be anchored there too. Else nothing.
+        """
+        pattern = self.regex.pattern
+        if not isinstance(pattern, str) or self.regex.flags != re.UNICODE:
+            return {}
+        return {"pattern": pattern if pattern.startswith("^") else "^(?:" + pattern + ")"}
 
     def validate(self, field_name: str, value: Any):
         """

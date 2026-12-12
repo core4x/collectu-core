@@ -550,5 +550,237 @@
   "annotation": "tuple[int, str]",
   "schema": null,
   "validate": null
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "enum": [
+    "a",
+    "b"
+   ],
+   "type": "string"
+  },
+  "validate": "OneOf(possibilities=[\"a\", \"b\"])"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "enum": [
+    "a",
+    "b"
+   ],
+   "type": "string"
+  },
+  "validate": "OneOf([\"a\", \"b\"], case_sensitive=False)"
+ },
+ {
+  "annotation": "list[str]",
+  "schema": {
+   "items": {
+    "enum": [
+     "a",
+     "b"
+    ],
+    "type": "string"
+   },
+   "type": "array"
+  },
+  "validate": "OneOf([\"a\", \"b\"])"
+ },
+ {
+  "annotation": "Optional[str]",
+  "schema": {
+   "anyOf": [
+    {
+     "enum": [
+      "a",
+      "b"
+     ],
+     "type": "string"
+    },
+    {
+     "type": "null"
+    }
+   ]
+  },
+  "validate": "OneOf([\"a\", \"b\"])"
+ },
+ {
+  "annotation": "int",
+  "schema": {
+   "enum": [
+    1,
+    2,
+    3
+   ],
+   "type": "integer"
+  },
+  "validate": "OneOf([1, 2, 3])"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "enum": [
+    "add",
+    "sub"
+   ],
+   "type": "string"
+  },
+  "validate": "OneOf(OPERATIONS)"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "type": "string"
+  },
+  "validate": "OneOf({\"a\", \"b\"})"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "enum": [
+    "low",
+    "high"
+   ],
+   "type": "string"
+  },
+  "validate": "OneOf(list(LEVELS))"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "enum": [
+    "low",
+    "high"
+   ],
+   "type": "string"
+  },
+  "validate": "OneOf(list(LEVELS.keys()))"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "enum": [
+    "none",
+    "low",
+    "high"
+   ],
+   "type": "string"
+  },
+  "validate": "OneOf([PREFIX] + list(LEVELS))"
+ },
+ {
+  "annotation": "int",
+  "schema": {
+   "maximum": 1000,
+   "minimum": 0,
+   "type": "integer"
+  },
+  "validate": "Range(min=0, max=1000, exclusive=False)"
+ },
+ {
+  "annotation": "int",
+  "schema": {
+   "exclusiveMaximum": 100,
+   "exclusiveMinimum": 0,
+   "type": "integer"
+  },
+  "validate": "Range(min=0, max=100)"
+ },
+ {
+  "annotation": "float",
+  "schema": {
+   "exclusiveMinimum": 0,
+   "type": "number"
+  },
+  "validate": "Range(min=0, exclusive=True)"
+ },
+ {
+  "annotation": "float",
+  "schema": {
+   "maximum": 1.5,
+   "type": "number"
+  },
+  "validate": "Range(max=1.5, exclusive=False)"
+ },
+ {
+  "annotation": "Union[float, int]",
+  "schema": {
+   "anyOf": [
+    {
+     "exclusiveMinimum": 0,
+     "type": "number"
+    },
+    {
+     "exclusiveMinimum": 0,
+     "type": "integer"
+    }
+   ]
+  },
+  "validate": "Range(min=0)"
+ },
+ {
+  "annotation": "float",
+  "schema": {
+   "type": "number"
+  },
+  "validate": "Range()"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "pattern": "^[a-z]+$",
+   "type": "string"
+  },
+  "validate": "Regex(regex=\"^[a-z]+$\")"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "pattern": "^(?:[a-z]+)",
+   "type": "string"
+  },
+  "validate": "Regex(r'[a-z]+')"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "pattern": "^[^\\d\\W]\\w*$",
+   "type": "string"
+  },
+  "validate": "Regex(regex=r'^[^\\d\\W]\\w*$', flags=re.UNICODE)"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "type": "string"
+  },
+  "validate": "Regex(regex=\"^a$\", flags=re.IGNORECASE)"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "type": "string"
+  },
+  "validate": "Regex(regex=\"(?i)^a$\")"
+ },
+ {
+  "annotation": "str",
+  "schema": {
+   "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,39}$",
+   "type": "string"
+  },
+  "validate": "Regex(regex=NAME_PATTERN)"
+ },
+ {
+  "annotation": "List[Child]",
+  "schema": {
+   "items": {
+    "additionalProperties": true,
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "validate": "NestedListClassValidation(Child, \"children\")"
  }
 ]

@@ -3,6 +3,7 @@ The JSON Schema of the types of parameters, and the contract file collectu-hub-a
 """
 import json
 import pathlib
+import re
 import unittest
 from typing import Annotated, Any, List, Union
 from unittest import mock
@@ -11,7 +12,8 @@ from unittest import mock
 import pydantic
 
 # Internal imports.
-from models.field_schemas import field_schema, with_validation
+from models.field_schemas import field_schema, parameter_schema, with_validation
+from models.validations import NestedListClassValidation, OneOf, Range, Regex, Validation
 from test.models import write_field_schemas
 from test.models.test_models_field_types import Child
 
@@ -75,6 +77,53 @@ class TestWithValidation(unittest.TestCase):
     def test_keywords_go_onto_the_entries_of_a_list(self):
         self.assertEqual({"items": {"enum": ["a"], "type": "string"}, "type": "array"},
                          with_validation({"items": {"type": "string"}, "type": "array"}, {"enum": ["a"]}))
+
+
+class TestValidationSchema(unittest.TestCase):
+    def test_one_of(self):
+        self.assertEqual({"enum": ["a", "b"]}, OneOf(["a", "b"]).json_schema())
+        self.assertEqual({"enum": ["a", "b"]}, OneOf(("a", "b"), case_sensitive=False).json_schema())
+        self.assertEqual({"enum": [1, 2.5, True, None, "x"]}, OneOf([1, 2.5, True, None, "x"]).json_schema())
+        for possibilities in ({"a"}, [], [object()]):
+            with self.subTest(possibilities=possibilities):
+                self.assertEqual({}, OneOf(possibilities).json_schema())
+
+    def test_range(self):
+        self.assertEqual({"exclusiveMinimum": 0, "exclusiveMaximum": 10}, Range(min=0, max=10).json_schema())
+        self.assertEqual({"minimum": 0, "maximum": 10}, Range(min=0, max=10, exclusive=False).json_schema())
+        self.assertEqual({"maximum": 1.5}, Range(max=1.5, exclusive=False).json_schema())
+        self.assertEqual({}, Range().json_schema())
+        self.assertEqual({}, Range(min=True, max="1").json_schema())
+
+    def test_regex(self):
+        self.assertEqual({"pattern": "^[a-z]+$"}, Regex("^[a-z]+$").json_schema())
+        self.assertEqual({"pattern": "^(?:[a-z]+)"}, Regex("[a-z]+").json_schema())
+        self.assertEqual({"pattern": r"^\w+$"}, Regex(r"^\w+$", flags=re.UNICODE).json_schema())
+        self.assertEqual({"pattern": "^a$"}, Regex(re.compile("^a$")).json_schema())
+        for regex in (Regex("^a$", flags=re.IGNORECASE), Regex("(?i)^a$"), Regex(b"^a$")):
+            with self.subTest(regex=regex.regex):
+                self.assertEqual({}, regex.json_schema())
+
+    def test_other_validations_add_nothing(self):
+        self.assertEqual({}, NestedListClassValidation(Child, "children").json_schema())
+
+
+class TestParameterSchema(unittest.TestCase):
+    def test_a_validation_is_added(self):
+        self.assertEqual({"exclusiveMinimum": 0, "type": "integer"}, parameter_schema(int, Range(min=0)))
+
+    def test_no_validation(self):
+        self.assertEqual({"type": "string"}, parameter_schema(str, None))
+        self.assertEqual({"type": "string"}, parameter_schema(str, object()))
+
+    def test_an_unsupported_type_has_no_schema_whatever_the_validation(self):
+        self.assertIsNone(parameter_schema(_Opaque, OneOf(["a"])))
+
+    def test_a_validation_failing_to_describe_itself_adds_nothing(self):
+        class Failing(Validation):
+            def validate(self, field_name, value): ...
+            def json_schema(self): raise RuntimeError("no")
+        self.assertEqual({"type": "string"}, parameter_schema(str, Failing()))
 
 
 class TestContract(unittest.TestCase):

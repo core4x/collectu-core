@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional, Set, Union
 
 # Internal imports.
-from models.field_schemas import field_schema
+from models.field_schemas import parameter_schema
 from models.validations import NestedListClassValidation, OneOf, Range, Regex
 from test.models.test_models_field_types import Child
 
@@ -42,7 +42,22 @@ TYPE_CASES = [
 ]
 """The annotations, written as in a module, and no validation."""
 
-CASES = TYPE_CASES
+VALIDATION_CASES = [
+    ("str", 'OneOf(possibilities=["a", "b"])'), ("str", 'OneOf(["a", "b"], case_sensitive=False)'),
+    ("list[str]", 'OneOf(["a", "b"])'), ("Optional[str]", 'OneOf(["a", "b"])'), ("int", "OneOf([1, 2, 3])"),
+    ("str", "OneOf(OPERATIONS)"), ("str", 'OneOf({"a", "b"})'),
+    ("str", "OneOf(list(LEVELS))"), ("str", "OneOf(list(LEVELS.keys()))"), ("str", "OneOf([PREFIX] + list(LEVELS))"),
+    ("int", "Range(min=0, max=1000, exclusive=False)"), ("int", "Range(min=0, max=100)"),
+    ("float", "Range(min=0, exclusive=True)"), ("float", "Range(max=1.5, exclusive=False)"),
+    ("Union[float, int]", "Range(min=0)"), ("float", "Range()"),
+    ("str", 'Regex(regex="^[a-z]+$")'), ("str", "Regex(r'[a-z]+')"),
+    ("str", r"Regex(regex=r'^[^\d\W]\w*$', flags=re.UNICODE)"), ("str", 'Regex(regex="^a$", flags=re.IGNORECASE)'),
+    ("str", 'Regex(regex="(?i)^a$")'), ("str", "Regex(regex=NAME_PATTERN)"),
+    ("List[Child]", 'NestedListClassValidation(Child, "children")'),
+]
+"""The annotations with the `validate=` they are used with, both written as in a module."""
+
+CASES = TYPE_CASES + VALIDATION_CASES
 """The entries of the contract, in order."""
 
 NAMESPACE: dict[str, Any] = {
@@ -60,7 +75,8 @@ def contract() -> list[dict]:
     """
     :returns: The entries of the contract: the annotation, the validation (both as text) and the schema made.
     """
-    return [{"annotation": annotation, "validate": validate, "schema": field_schema(eval(annotation, NAMESPACE))}
+    return [{"annotation": annotation, "validate": validate, "schema": parameter_schema(eval(annotation, NAMESPACE),
+                                                                 eval(validate, NAMESPACE) if validate else None)}
             for annotation, validate in CASES]
 
 

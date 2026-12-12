@@ -13,6 +13,7 @@ import pydantic
 
 # Internal imports.
 from models.field_types import UnsupportedFieldType, field_adapter
+from models.validations import Validation
 
 SCHEMA_KEYWORDS = frozenset({"type", "anyOf", "items", "additionalProperties", "uniqueItems", "format", "enum",
                              "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "pattern"})
@@ -74,3 +75,20 @@ def with_validation(schema: dict, keywords: dict) -> dict:
     if schema.get("type") == "array" and isinstance(schema.get("items"), dict):
         return {**schema, "items": with_validation(schema["items"], keywords)}
     return {**schema, **keywords}
+
+
+def parameter_schema(annotation: Any, validation: Any) -> dict | None:
+    """
+    :param annotation: The type of a parameter, as written in the configuration class of a module.
+    :param validation: Its `validate=` metadata, anything but a `Validation` adds nothing.
+    :returns: The schema of the type with what the validation adds, see `with_validation`. None if the type has no
+    schema. A validation that fails to describe itself adds nothing.
+    """
+    schema = field_schema(annotation)
+    if schema is None or not isinstance(validation, Validation):
+        return schema
+    try:
+        keywords = validation.json_schema()
+    except Exception:
+        return schema
+    return with_validation(schema, keywords)
