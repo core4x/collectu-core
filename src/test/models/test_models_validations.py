@@ -573,7 +573,7 @@ class TestValidateConfiguration(unittest.TestCase):
         # The class of a module decides its kind, so each name is registered with one.
         self.kinds = {"input": AbstractInputModule, "tag": AbstractTagModule, "variable": AbstractVariableModule,
                       "processor": AbstractProcessorModule, "output": AbstractOutputModule}
-        data_layer.registered_modules = {
+        data_layer.registered_modules = data_layer.ModuleRegistry({
             "outputs.test.buffer_1": type("OutputModule", (AbstractOutputModule,), {"can_be_buffer": True}),
             "outputs.test.collector_1": type("OutputModule", (AbstractOutputModule,), {}),
             "processors.test.multiplier_1": type("ProcessorModule", (AbstractProcessorModule,), {}),
@@ -581,7 +581,7 @@ class TestValidateConfiguration(unittest.TestCase):
             "inputs.test.client_1.tag": type("TagModule", (AbstractTagModule,), {}),
             "inputs.test.client_1.variable": type("VariableModule", (AbstractVariableModule,), {}),
             "inputs.test.source_1.variable": type("VariableModule", (AbstractVariableModule,), {}),
-            "inputs.test.other_1": type("InputModule", (AbstractInputModule,), {})}
+            "inputs.test.other_1": type("InputModule", (AbstractInputModule,), {})})
 
     def test_the_class_of_a_linked_module_decides_whether_it_can_be_linked_to(self):
         """
@@ -611,6 +611,14 @@ class TestValidateConfiguration(unittest.TestCase):
                          _module("collector", "outputs.test.collector_1")]
         self.assertEqual(models.validations.validate_configuration(configuration), {})
         self.assertEqual(models.validations.validate_configuration([]), {})
+
+    def test_module_names_are_not_case_sensitive(self):
+        configuration = [_module("client", "Inputs.Test.Client_1", version=1),
+                         _module("tag", "inputs.test.CLIENT_1.Tag", input_module="client", links=["collector"],
+                                 version=1),
+                         _module("source", "Inputs.Test.Source_1.Variable", links=["tag"]),
+                         _module("collector", "OUTPUTS.TEST.COLLECTOR_1")]
+        self.assertEqual(models.validations.validate_configuration(configuration), {})
 
     def test_module_ids_are_unique(self):
         errors = models.validations.validate_configuration([_module("a", "inputs.test.client_1"),

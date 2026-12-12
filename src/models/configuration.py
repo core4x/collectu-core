@@ -108,6 +108,9 @@ class Module:
         default=0)
 
     def __post_init__(self):
+        # Module names are not case sensitive, so they are written one way: in lower case, as they are registered.
+        if isinstance(self.module_name, str):
+            self.module_name = self.module_name.lower()
         models.validations.validate_module(self)
 
     def __getattribute__(self, name):

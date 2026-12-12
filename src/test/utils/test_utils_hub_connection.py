@@ -162,6 +162,11 @@ class TestIsNewerThanRegistered(GlobalStateTestCase):
         self.assertEqual(utils.hub_connection._base_name("inputs.test.client_1.tag"), "inputs.test.client_1")
         self.assertEqual(utils.hub_connection._base_name("outputs.test.collector_1"), "outputs.test.collector_1")
 
+    def test_module_names_are_not_case_sensitive(self):
+        self.assertEqual(utils.hub_connection._base_name("Inputs.Test.Client_1.Variable"), "inputs.test.client_1")
+        self.assertFalse(self._newer("Inputs.Test.Client_1", latest={"version": 2}))
+        self.assertTrue(self._newer("INPUTS.TEST.CLIENT_1", latest={"version": 3}))
+
 
 class TestDownloadModule(_HubTestCase):
 
@@ -219,6 +224,17 @@ class TestDownloadModule(_HubTestCase):
 
         self.assertTrue(utils.hub_connection.download_module("\u200binputs.test.client_1.variable\ufeff \n",
                                                              session=hub))
+
+        self.assertEqual(hub.requests[0][2]["module_name"], "inputs.test.client_1")
+        self.written.assert_called_once_with(module_name="inputs.test.client_1", code=CODE)
+
+    def test_the_hub_is_asked_for_the_name_in_lower_case(self):
+        """
+        Module names are not case sensitive. The hub writes them in lower case.
+        """
+        hub = _Hub(modules={"inputs.test.client_1": _module("inputs.test.client_1", version=1, code=CODE)})
+
+        self.assertTrue(utils.hub_connection.download_module("Inputs.Test.Client_1", session=hub))
 
         self.assertEqual(hub.requests[0][2]["module_name"], "inputs.test.client_1")
         self.written.assert_called_once_with(module_name="inputs.test.client_1", code=CODE)
@@ -468,6 +484,14 @@ class TestSendModules(_HubTestCase):
         utils.hub_connection.send_modules(module_names=None)
 
         self.assertEqual(sorted(body["module_name"] for _, body in self.hub.sent("POST")),
+                         ["outputs.test.collector_1", "processors.test.multiplier_1"])
+
+    def test_a_module_is_found_and_sent_however_the_case_of_its_name_is_written(self):
+        self._write("modules/custom/processors/Test/Multiplier_1.py", "# A processor.\n")
+
+        utils.hub_connection.send_modules(module_names=["Outputs.Test.Collector_1", "processors.test.multiplier_1"])
+
+        self.assertEqual([body["module_name"] for _, body in self.hub.sent("POST")],
                          ["outputs.test.collector_1", "processors.test.multiplier_1"])
 
     def test_a_module_which_can_not_be_found_is_reported(self):

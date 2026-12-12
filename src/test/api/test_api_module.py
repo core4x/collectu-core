@@ -9,6 +9,7 @@ from unittest import mock
 # Internal imports.
 import models
 import utils.hub_connection
+import utils.plugin_interface
 from test.helpers import GlobalStateTestCase
 
 # Third party imports.
@@ -146,6 +147,31 @@ class TestModuleData(ModuleApiTestCase):
         body = self.client.get("/api/v1/module/data").json()
 
         self.assertEqual([entry["last_data"]["fields"] for entry in body], [{"value": 7}])
+
+
+class TestModuleCode(ModuleApiTestCase):
+    """
+    The source code of a module, by its module name - which is not case sensitive.
+    """
+
+    def setUp(self):
+        super().setUp()
+        files = {"outputs.test.collector_1": {"code": "# The collector.\n", "path": "collector_1.py"}}
+        for name, answer in (("get_all_module_files", files), ("get_all_custom_module_files", {})):
+            patcher = mock.patch.object(utils.plugin_interface, name, return_value=dict(answer))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_the_code_is_found_however_the_case_of_the_name_is_written(self):
+        for name in ("outputs.test.collector_1", "Outputs.Test.Collector_1"):
+            with self.subTest(name=name):
+                response = self.client.get(f"/api/v1/module/{name}/code")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {"module_name": "outputs.test.collector_1",
+                                                   "code": "# The collector.\n"})
+
+    def test_an_unknown_module_has_no_code(self):
+        self.assertEqual(self.client.get("/api/v1/module/outputs.test.missing_1/code").status_code, 404)
 
 
 if __name__ == '__main__':

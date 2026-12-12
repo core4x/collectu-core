@@ -104,6 +104,8 @@ def module_registry_entries(modname: str, module: Any) -> list[tuple[str, Any]]:
 
     :returns: A list of (registry key, module class) pairs, empty for an unknown module type.
     """
+    # Module names are not case sensitive, so they are registered in lower case (see `data_layer.module_name`).
+    modname = data_layer.module_name(modname)
     if modname.startswith("inputs."):
         attributes = [("InputModule", modname),
                       ("VariableModule", modname + ".variable"),
@@ -471,7 +473,8 @@ def get_all_module_files() -> dict[str, dict[str, Any]]:
         for filename in filenames:
             if filename.endswith('.py') and filename != "__init__.py":
                 found_path = pathlib.Path(os.path.join(dirpath, filename))
-                module_name = dirpath.replace("modules", "").replace(os.sep, ".")[1:] + "." + filename[:-3]
+                module_name = data_layer.module_name(
+                    dirpath.replace("modules", "").replace(os.sep, ".")[1:] + "." + filename[:-3])
                 if (module_name.startswith("processors.") or
                         module_name.startswith("inputs.") or
                         module_name.startswith("outputs.")):
@@ -509,8 +512,8 @@ def get_all_custom_module_files() -> dict[str, dict[str, Any]]:
             )
             if filename.endswith('.py') and filename != "__init__.py" and is_module_dir:
                 found_path = pathlib.Path(os.path.join(dirpath, filename))
-                module_name = dirpath.replace(str(custom_folder_path), "").replace(os.sep, ".")[1:] \
-                    + "." + filename[:-3]
+                module_name = data_layer.module_name(
+                    dirpath.replace(str(custom_folder_path), "").replace(os.sep, ".")[1:] + "." + filename[:-3])
                 found_modules[module_name] = {"code": found_path.read_text(encoding="utf-8"),
                                               "path": found_path}
     return found_modules
@@ -698,6 +701,27 @@ def dynamically_import_module(module_path: str):
                 .format(modname, getattr(imported_module, "__version__", "unknown")))
 
 
+def _find_ignoring_case(root: str | pathlib.Path, parts: list[str]) -> pathlib.Path | None:
+    """
+    The existing file at the given path below a folder, however the case of its folders and its name is written.
+
+    :param root: The folder, e.g. 'modules'.
+    :param parts: The folders and the file name below it, e.g. ['inputs', 'opcua', 'client_1.py'].
+    :returns: The file, or None if there is none.
+    """
+    current = pathlib.Path(root)
+    for part in parts:
+        if not current.is_dir():
+            return None
+        if (current / part).exists():
+            current = current / part
+            continue
+        current = next((entry for entry in current.iterdir() if entry.name.lower() == part.lower()), None)
+        if current is None:
+            return None
+    return current if current.is_file() else None
+
+
 def write_module_to_file(module_name: str, code: str, import_module: bool = True):
     """
     Write the given module to file, or update the existing file and import the module.
@@ -709,6 +733,9 @@ def write_module_to_file(module_name: str, code: str, import_module: bool = True
     # Check if a custom module folder exists.
     custom_folder_path = get_custom_module_folder()
 
+    # Module names are not case sensitive (see `data_layer.module_name`): a new module file is named in lower case, and
+    # an existing one is found however its case is written.
+    module_name = data_layer.module_name(module_name)
     module_type = module_name.split(".", 1)[0]
     if module_type not in ("inputs", "outputs", "processors"):
         raise Exception("Unknown module: {0}.".format(module_name))
@@ -720,11 +747,12 @@ def write_module_to_file(module_name: str, code: str, import_module: bool = True
     # folder wins, so an update lands on the copy that is actually being loaded.
     file = None
     if custom_folder_path is not None:
-        custom_file = os.path.join(custom_folder_path, module_type, *path_list)
-        if os.path.isfile(custom_file):
-            file = custom_file
+        custom_file = _find_ignoring_case(custom_folder_path, [module_type, *path_list])
+        if custom_file is not None:
+            file = str(custom_file)
     if not file:
-        file = os.path.join('modules', module_type, *path_list)
+        existing_file = _find_ignoring_case("modules", [module_type, *path_list])
+        file = str(existing_file) if existing_file is not None else os.path.join('modules', module_type, *path_list)
 
     # Create directory.
     pathlib.Path(file).parent.mkdir(parents=True, exist_ok=True)

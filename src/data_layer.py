@@ -13,6 +13,56 @@ if TYPE_CHECKING:
     import models
 
 
+def module_name(name: Any) -> Any:
+    """
+    The way a module name is written in this app, however it was given: module names are not case sensitive, so
+    'Inputs.OPCUA.Client_1' names 'inputs.opcua.client_1'. The hub writes them in lower case as well.
+
+    :param name: The module name. Anything which is no text is returned as it is.
+    :returns: The module name in lower case.
+    """
+    return name.lower() if isinstance(name, str) else name
+
+
+class ModuleRegistry(dict):
+    """
+    The module classes by their module name, e.g. 'inputs.opcua.client_1.variable'. A name is stored the way
+    `module_name` writes it, and found however its case is written.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.update(*args, **kwargs)
+
+    def __getitem__(self, name):
+        return super().__getitem__(module_name(name))
+
+    def __setitem__(self, name, module_class):
+        super().__setitem__(module_name(name), module_class)
+
+    def __delitem__(self, name):
+        super().__delitem__(module_name(name))
+
+    def __contains__(self, name) -> bool:
+        return super().__contains__(module_name(name))
+
+    def get(self, name, default=None):
+        return super().get(module_name(name), default)
+
+    def pop(self, name, *default):
+        return super().pop(module_name(name), *default)
+
+    def setdefault(self, name, default=None):
+        return super().setdefault(module_name(name), default)
+
+    def update(self, *args, **kwargs):
+        for name, module_class in dict(*args, **kwargs).items():
+            self[name] = module_class
+
+    def copy(self) -> "ModuleRegistry":
+        return ModuleRegistry(self)
+
+
 version: str = "unknown"
 """The version of the application."""
 
@@ -24,8 +74,8 @@ settings: dict[str, str] = {}
 If these settings are changed, you have to call utils.initialization.update_env_variables. 
 However, some environment variables are only loaded during start-up. So, better restart the complete app."""
 
-registered_modules: dict[str, Any] = {}
-"""All available modules with the module name as key."""
+registered_modules: ModuleRegistry = ModuleRegistry()
+"""All available modules with the module name as key - in lower case, and found however its case is written."""
 
 mothership_data: dict[str, "models.MothershipData"] = {}
 """The received mothership data with the app_id as key."""

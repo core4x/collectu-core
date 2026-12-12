@@ -93,6 +93,13 @@ class TestDefaults(unittest.TestCase):
         self.assertFalse(hasattr(models.InputModule(id="input", module_name="inputs.test.client_1"), "links"))
         self.assertFalse(hasattr(models.OutputModule(id="output", module_name="outputs.test.collector_1"), "links"))
 
+    def test_the_module_name_is_written_in_lower_case(self):
+        """
+        Module names are not case sensitive, so they are written one way: as the modules are registered.
+        """
+        module = models.Module(id="module", module_name="Inputs.Test.Client_1")
+        self.assertEqual(module.module_name, "inputs.test.client_1")
+
     def test_a_list_default_is_not_shared_between_modules(self):
         first, second = _module(id="first"), _module(id="second")
         first.links.append("target")

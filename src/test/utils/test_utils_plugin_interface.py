@@ -522,8 +522,8 @@ class TestModuleDescriptions(helpers.GlobalStateTestCase):
             def import_third_party_requirements(cls) -> bool:
                 raise ImportError("No module named 'collectu_test_missing'")
 
-        data_layer.registered_modules = {"outputs.test.collector_1": helpers.Collector,
-                                         "outputs.test.missing_1": Missing}
+        data_layer.registered_modules = data_layer.ModuleRegistry({"outputs.test.collector_1": helpers.Collector,
+                                                                   "outputs.test.missing_1": Missing})
 
         self.assertEqual(utils.plugin_interface.get_plugin_requirement_status(),
                          [{"name": "outputs.test.collector_1", "description": "An output of the tests.",
@@ -545,8 +545,8 @@ class TestModuleDescriptions(helpers.GlobalStateTestCase):
             def import_third_party_requirements(cls) -> bool:
                 raise FileNotFoundError("Could not find module 'TcAdsDll.dll'.")
 
-        data_layer.registered_modules = {"outputs.test.broken_1": Broken,
-                                         "outputs.test.collector_1": helpers.Collector}
+        data_layer.registered_modules = data_layer.ModuleRegistry({"outputs.test.broken_1": Broken,
+                                                                   "outputs.test.collector_1": helpers.Collector})
 
         with self.assertLogs(utils.plugin_interface.logger, level="WARNING") as logs:
             status = utils.plugin_interface.get_plugin_requirement_status()
@@ -555,9 +555,9 @@ class TestModuleDescriptions(helpers.GlobalStateTestCase):
         self.assertIn("TcAdsDll.dll", "\n".join(logs.output), "Why the requirements failed is missing from the log.")
 
     def test_the_requirements_of_all_modules_are_listed_once_and_sorted(self):
-        data_layer.registered_modules = {
+        data_layer.registered_modules = data_layer.ModuleRegistry({
             "outputs.a_1": types.SimpleNamespace(third_party_requirements=["b==1", "A>=2"]),
-            "outputs.b_1": types.SimpleNamespace(third_party_requirements=["b==1", "a"])}
+            "outputs.b_1": types.SimpleNamespace(third_party_requirements=["b==1", "a"])})
         self.assertEqual(utils.plugin_interface.get_list_of_all_module_requirements(), ["a", "A>=2", "b==1"])
 
 
@@ -664,6 +664,18 @@ class TestLoadModules(_ModuleFolderTestCase):
         self.assertEqual(sorted(name for name in data_layer.registered_modules if name.startswith("inputs.")),
                          ["inputs.test.client_1", "inputs.test.client_1.tag", "inputs.test.client_1.variable"])
 
+    def test_a_module_in_a_folder_written_in_capitals_is_registered_in_lower_case(self):
+        self.write("inputs/Test/Client_1.py", INPUT_MODULE)
+        self.write("custom/outputs/Test/Other_1.py", OUTPUT_MODULE.format(description="Other."))
+
+        utils.plugin_interface.load_modules()
+
+        self.assertEqual(sorted(name for name in data_layer.registered_modules if "test.client_1" in name
+                                or "test.other_1" in name),
+                         ["inputs.test.client_1", "inputs.test.client_1.tag", "inputs.test.client_1.variable",
+                          "outputs.test.other_1"])
+        self.assertEqual(data_layer.registered_modules["Outputs.Test.Other_1"].description, "Other.")
+
     def test_a_custom_module_wins_over_one_of_the_same_name(self):
         data_layer.registered_modules["outputs.test.collector_1"] = helpers.Collector
         with self.assertLogs(utils.plugin_interface.logger, level="WARNING") as logs:
@@ -763,6 +775,38 @@ class TestModuleFiles(_ModuleFolderTestCase):
         custom_files = utils.plugin_interface.get_all_custom_module_files()
         self.assertEqual(list(custom_files), ["processors.test.multiplier_1"])
         self.assertEqual(custom_files["processors.test.multiplier_1"]["code"], "# A processor.\n")
+
+    def test_a_module_named_in_another_case_is_written_in_lower_case(self):
+        utils.plugin_interface.write_module_to_file(module_name="Outputs.Test.Collector_1", code="# Code.\n",
+                                                    import_module=False)
+
+        self.assertIn("outputs", os.listdir(self.folder))
+        self.assertIn("test", os.listdir(os.path.join(self.folder, "outputs")))
+        self.assertIn("collector_1.py", os.listdir(os.path.join(self.folder, "outputs", "test")))
+
+    def test_an_existing_file_named_in_another_case_is_updated(self):
+        """
+        Rather than a second file next to it, which would register the same module once more.
+        """
+        os.environ["CUSTOM_MODULE_FOLDER"] = "custom"
+        custom = self.write("custom/outputs/Test/Collector_1.py", "# Old code.\n")
+
+        utils.plugin_interface.write_module_to_file(module_name="outputs.test.collector_1", code="# New code.\n",
+                                                    import_module=False)
+
+        with open(custom, encoding="utf-8") as file:
+            self.assertEqual(file.read(), "# New code.\n")
+        self.assertEqual([name for name in os.listdir(os.path.dirname(custom)) if name != "__init__.py"],
+                         ["Collector_1.py"])
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "outputs")))
+
+    def test_module_files_are_listed_by_their_module_name_in_lower_case(self):
+        os.environ["CUSTOM_MODULE_FOLDER"] = "custom"
+        self.write("outputs/Test/Collector_1.py", "# An output.\n")
+        self.write("custom/processors/Test/Multiplier_1.py", "# A processor.\n")
+
+        self.assertEqual(list(utils.plugin_interface.get_all_module_files()), ["outputs.test.collector_1"])
+        self.assertEqual(list(utils.plugin_interface.get_all_custom_module_files()), ["processors.test.multiplier_1"])
 
     def test_without_a_custom_module_folder_there_are_no_custom_module_files(self):
         os.environ.pop("CUSTOM_MODULE_FOLDER", None)

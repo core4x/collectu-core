@@ -107,12 +107,13 @@ def download_modules(requested_module_types: str = "minimal"):
 
 def _base_name(module_name: str) -> str:
     """
-    The module name without the variable/tag suffix a registered input module can carry.
+    The module name without the variable/tag suffix a registered input module can carry - in lower case, as module
+    names are not case sensitive (see `data_layer.module_name`).
 
     :param module_name: The module name.
     :return: The name the hub knows the module by.
     """
-    return module_name.removesuffix(".variable").removesuffix(".tag")
+    return data_layer.module_name(module_name).removesuffix(".variable").removesuffix(".tag")
 
 
 def _is_newer_than_registered(module: dict) -> bool:
@@ -122,7 +123,7 @@ def _is_newer_than_registered(module: dict) -> bool:
     :param module: The module as returned by the hub.
     :return: True if it should be written to file.
     """
-    hub_name = module.get("module_name")
+    hub_name = data_layer.module_name(module.get("module_name"))
     registered_versions = [registered.version for name, registered in list(data_layer.registered_modules.items())
                            if _base_name(name) == hub_name]
     if not registered_versions:
@@ -327,6 +328,9 @@ def send_modules(module_names: List[str] | None):
     else:
         custom_folder_path = None
 
+    if module_names:
+        # Module names are not case sensitive (see `data_layer.module_name`).
+        module_names = [data_layer.module_name(module_name) for module_name in module_names]
     if custom_folder_path is None and not module_names:
         logger.error("Can not send all own modules. No custom module folder found. "
                      "Please specify a custom module folder (e.g. in {0}) or specify the module(s) to be sent."
@@ -354,12 +358,14 @@ def send_modules(module_names: List[str] | None):
             """
             *relative_dirs, filename_without_extension = full_relative_path.split(os.sep)
 
+            # Module names are not case sensitive, so neither are the folders and the file of a module.
             for dirpath, dirnames, filenames in os.walk(search_dir):
                 relative_dir = os.path.relpath(dirpath, search_dir)
-                if os.path.join(*relative_dirs) in relative_dir:
-                    python_filename = f"{filename_without_extension}.py"
-                    if python_filename in filenames:
-                        return pathlib.Path(os.path.join(dirpath, python_filename))
+                if os.path.join(*relative_dirs).lower() in relative_dir.lower():
+                    python_filename = f"{filename_without_extension}.py".lower()
+                    found = next((filename for filename in filenames if filename.lower() == python_filename), None)
+                    if found is not None:
+                        return pathlib.Path(os.path.join(dirpath, found))
             return None
 
         def send_module(module_name: str, code: str):

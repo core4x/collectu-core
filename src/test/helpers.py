@@ -336,7 +336,7 @@ class GlobalStateTestCase(unittest.TestCase):
         data_layer.version = "unknown"
         data_layer.running = True
         data_layer.settings = {}
-        data_layer.registered_modules = {}
+        data_layer.registered_modules = data_layer.ModuleRegistry()
         data_layer.mothership_data = {}
         data_layer.mothership_tasks = {}
         data_layer.latest_logs = collections.deque(maxlen=config.NUMBER_OF_BUFFERED_LOGS)

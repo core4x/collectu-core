@@ -391,8 +391,9 @@ def validate_configuration(configuration: list[Any]) -> dict[str, list[str]]:
                 elif not _is_kind(input_module, AbstractInputModule):
                     errors[getattr(module, "id", "-")].append(f"The given input_module '{value}' is no input module.")
                 else:
-                    family = getattr(module, 'module_name', 'undefined').removesuffix('.tag').removesuffix('.variable')
-                    if getattr(input_module, "module_name", "-") != family:
+                    family = data_layer.module_name(getattr(module, 'module_name', 'undefined')
+                                                    ).removesuffix('.tag').removesuffix('.variable')
+                    if data_layer.module_name(getattr(input_module, "module_name", "-")) != family:
                         errors[getattr(module, "id", "-")].append(
                             f"The given input_module {value} should be a module with the name {family}, "
                             f"but was {getattr(input_module, 'module_name', '-')}.")
@@ -436,7 +437,8 @@ def validate_configuration(configuration: list[Any]) -> dict[str, list[str]]:
                                                       f"but no buffer module was defined.")
         # Check if modules of the same type, have the same version. If not, use the latest version.
         if getattr(module, "version", 0):
-            module_name = getattr(module, 'module_name', 'undefined').removesuffix('.tag').removesuffix('.variable')
+            module_name = data_layer.module_name(getattr(module, 'module_name', 'undefined')
+                                                 ).removesuffix('.tag').removesuffix('.variable')
             versions[module_name].append(getattr(module, "version"))
 
     for module_name, version_list in versions.items():
