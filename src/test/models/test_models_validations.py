@@ -1,16 +1,22 @@
 import re
-import types
 import unittest
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Tuple, Dict, List, Union, Any, Optional
+from typing import Dict, List, Union, Any, Optional
 from unittest import mock
 
 # Internal imports.
 import data_layer
 import models.validations
 from models.validations import ValidationError
+
+
+class _Opaque:
+    """
+    A type Pydantic can not check.
+    """
+    pass
 
 
 class TestConfiguration(unittest.TestCase):
@@ -92,7 +98,7 @@ class TestConfiguration(unittest.TestCase):
             """
             A test module.
             """
-            tuple: Tuple[int, str] = field(
+            opaque: _Opaque = field(
                 metadata=dict(description="Unknown field type.",
                               required=True,
                               dynamic=False),
@@ -103,8 +109,8 @@ class TestConfiguration(unittest.TestCase):
             """
             A test module.
             """
-            an_unknown_union: Union[Tuple[int, int]] = field(
-                metadata=dict(description="Can be a union of tuple.",
+            an_unknown_union: Union[_Opaque, int] = field(
+                metadata=dict(description="A union with a type which can not be checked.",
                               required=False,
                               dynamic=False),
                 default_factory=tuple)
@@ -121,7 +127,7 @@ class TestConfiguration(unittest.TestCase):
             print(cm.exception)
         # Unknown data type.
         with self.assertRaises(ValidationError) as cm:
-            models.validations.validate_module(module=Module4(**{"tuple": "wrong"}))
+            models.validations.validate_module(module=Module4(**{"opaque": "wrong"}))
         if self.show_validation_messages:
             print(cm.exception)
         # Test Union of wrong type.
@@ -524,6 +530,23 @@ class TestFieldTypes(unittest.TestCase):
         self.assertEqual(self._validate(int | float, 2.5), (2.5, []))
         self.assertEqual(len(self._validate(int | float, "five")[1]), 1)
 
+    def test_a_number_with_a_fraction_is_no_whole_number(self):
+        value, messages = self._validate(int, 5.7)
+        self.assertEqual((value, len(messages)), (5.7, 1))
+
+    def test_the_given_list_is_not_changed(self):
+        """
+        It may be shared, e.g. by a YAML anchor or by the dict the API was given.
+        """
+        given = ["1", "2"]
+        self.assertEqual(self._validate(list[int], given), ([1, 2], []))
+        self.assertEqual(given, ["1", "2"])
+
+    def test_a_long_value_is_shortened_in_the_message(self):
+        _, messages = self._validate(int, list(range(10_000)))
+        self.assertTrue(messages[0].startswith("Expected field parameter to be of type <class 'int'>. Got [0, 1, 2"))
+        self.assertLess(len(messages[0]), 400)
+
     def test_a_validation_which_fails_unexpectedly_is_reported(self):
         validation = mock.Mock(spec=models.validations.Validation)
         validation.validate.side_effect = TypeError("Unexpected.")
@@ -539,19 +562,6 @@ class TestFieldTypes(unittest.TestCase):
         with self.assertRaises(ValidationError) as raised:
             models.validations.validate_module(Module())
         self.assertEqual(raised.exception.args[0], ["Could not validate field parameter with value 1: Unexpected."])
-
-
-class TestNormalizeUnion(unittest.TestCase):
-
-    def test_unions_of_both_spellings_are_recognized(self):
-        for union in (int | None, Optional[int], Union[int, None]):
-            with self.subTest(union=union):
-                self.assertEqual(models.validations.normalize_union(union), (True, (int, types.NoneType)))
-
-    def test_other_types_are_no_union(self):
-        for annotation in (int, list[int], dict[str, int], Any):
-            with self.subTest(annotation=annotation):
-                self.assertEqual(models.validations.normalize_union(annotation), (False, ()))
 
 
 def _module(module_id: str, module_name: str, **parameters) -> SimpleNamespace:

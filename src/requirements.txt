@@ -2,6 +2,7 @@ cryptography==50.0.2
 GitPython==3.2.1
 Markdown==3.11.2
 packaging==26.3
+pydantic==2.14.2
 PyYAML==6.0.3
 requests==2.34.2
 tinydb==4.9.0

@@ -5,7 +5,7 @@ environment variables they resolve.
 import os
 import unittest
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from typing import Any, Optional, Union
 from unittest import mock
 
 # Internal imports.
@@ -56,6 +56,17 @@ class _Union(models.ProcessorModule):
         default=0)
     label: Optional[str] = field(
         metadata=dict(description="The label.",
+                      required=False),
+        default=None)
+
+
+@dataclass
+class _Any(models.ProcessorModule):
+    """
+    The configuration of a module with a parameter of any type.
+    """
+    value: Any = field(
+        metadata=dict(description="Anything.",
                       required=False),
         default=None)
 
@@ -252,7 +263,9 @@ class TestEnvironmentVariables(unittest.TestCase):
     """
 
     def setUp(self):
-        patcher = mock.patch.dict(os.environ, {"COLLECTU_TEST_HOST": "10.0.0.1", "COLLECTU_TEST_PORT": "502"})
+        # The variables a test sets are removed again afterward.
+        patcher = mock.patch.dict(os.environ, {"COLLECTU_TEST_HOST": "10.0.0.1", "COLLECTU_TEST_PORT": "502",
+                                               "COLLECTU_TEST_NODES": "", "COLLECTU_TEST_ANY": ""})
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -276,6 +289,17 @@ class TestEnvironmentVariables(unittest.TestCase):
         module = _Union(id="module", module_name="processors.test.module_1",
                         default_value="${env.COLLECTU_TEST_PORT}", label="${env.COLLECTU_TEST_PORT}")
         self.assertEqual((module.default_value, module.label), (502, "502"))
+
+    def test_a_list_takes_the_variable_as_a_list(self):
+        os.environ["COLLECTU_TEST_NODES"] = "['ns=2;i=1', 'ns=2;i=2']"
+        self.assertEqual(_module(nodes="${env.COLLECTU_TEST_NODES}").nodes, ["ns=2;i=1", "ns=2;i=2"])
+        os.environ["COLLECTU_TEST_NODES"] = "ns=2;i=1"
+        self.assertEqual(_module(nodes="${env.COLLECTU_TEST_NODES}").nodes, ["ns=2;i=1"])
+
+    def test_a_parameter_of_any_type_reads_the_variable_as_a_literal(self):
+        os.environ["COLLECTU_TEST_ANY"] = "5"
+        module = _Any(id="m", module_name="processors.test.module_1", value="${env.COLLECTU_TEST_ANY}")
+        self.assertEqual(module.value, 5)
 
     def test_variables_inside_a_text_are_replaced(self):
         module = _module(host="opc.tcp://${env.COLLECTU_TEST_HOST}:${env.COLLECTU_TEST_PORT}")

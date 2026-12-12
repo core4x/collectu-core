@@ -23,22 +23,26 @@ def _with_environment_variables(text: str, data_type: Any) -> Any:
     """
     A text with the environment variables it names replaced by their values, converted to the type of its field.
 
-    A variable which is not set stays as it is, and so does a text which can not be converted.
+    The text is converted by the same rules as a parameter given in the configuration (see `models.field_types`), and
+    a parameter of any type takes the Python literal it says. A variable which is not set stays as it is, and so does a
+    text which can not be converted: the validation reports it.
 
     :param text: The text.
     :param data_type: The type of the field, e.g. int.
     :returns: The value.
     """
     resolved = _ENVIRONMENT_VARIABLE.sub(lambda match: os.environ.get(match.group(1), match.group(0)), text)
-    is_union, union_types = models.validations.normalize_union(data_type)
-    try:
-        if data_type is str:
+    if data_type is str:
+        return resolved
+    if data_type is Any:
+        try:
+            return ast.literal_eval(resolved)
+        except Exception:
             return resolved
-        if is_union:
-            return models.validations.read_union_text(union_types, resolved)
-        if data_type in (int, float, bool, list):
-            return models.validations.convert(data_type, resolved)
-        return ast.literal_eval(resolved)
+    # Imported here, so importing the models does not import pydantic (see models.validations.validate_module).
+    import models.field_types
+    try:
+        return models.field_types.field_adapter(data_type).validate_python(resolved)
     except Exception:
         return resolved
 
