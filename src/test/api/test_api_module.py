@@ -1,19 +1,26 @@
 """
-The routes about modules which reach the hub: what the editor may offer to download, and whether it should.
+The routes about modules: the installed ones as the editor reads them, and the ones which reach the hub - what the
+editor may offer to download, and whether it should.
 """
+import json
 import os
 import unittest
+from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import Any, Optional
 from unittest import mock
 
 # Internal imports.
+import data_layer
 import models
 import utils.hub_connection
 import utils.plugin_interface
-from test.helpers import GlobalStateTestCase
+from models.validations import OneOf, Range
+from test.helpers import MODULES, GlobalStateTestCase, Multiplier
 
 # Third party imports.
 import requests
+from pydantic import TypeAdapter
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -31,11 +38,43 @@ except ImportError:
     # rather than this repository's.
     api_available = False
 
+if api_available:
+    # Outside the try: a checked out interface without these models is a failure, not a reason to skip.
+    from interface.api_v1.routers.schemas import (InputModuleParameters, ModuleDescription, ModuleParameter,
+                                                  ModuleParameterEntry)
+
 FOUND: dict = {"module_name": "outputs.test.collector_1", "module_type": "output", "version": 3, "public": True,
                "author": "Acme", "email": None, "description": "Collects.", "documentation": "# Collector",
                "deprecated": False, "third_party_requirements": [], "parameters": [{"key": "interval"}],
                "hub_id": "the-hubs-id", "official": True}
 """A module as utils.hub_connection.search_modules answers it."""
+
+INTERVAL: dict = {"key": "interval", "data_type": "str", "required": False, "category": "basic", "description": "",
+                  "secret": False, "default": None, "dynamic": False}
+"""The parameter of FOUND, as it is answered: with the defaults of what the hub left out."""
+
+
+@dataclass
+class Entry:
+    """
+    An entry of a list parameter of Described.
+    """
+    name: str = field(metadata=dict(description="The name."), default="")
+
+
+class Described(Multiplier):
+    """
+    A processor with a parameter of each kind the description of a module has: one with choices, one with a range or
+    null, one with the parameters of the dataclass it holds, and one with a mapping.
+    """
+
+    @dataclass
+    class Configuration(models.ProcessorModule):
+        limit: Optional[int] = field(metadata=dict(description="The limit.", validate=Range(min=0, max=10)),
+                                     default=None)
+        mode: str = field(metadata=dict(description="The mode.", validate=OneOf(["a", "b"])), default="a")
+        entries: list[Entry] = field(metadata=dict(description="The entries."), default_factory=list)
+        labels: dict[str, Any] = field(metadata=dict(description="The labels."), default_factory=dict)
 
 
 @unittest.skipUnless(api_available, "The interface submodule or FastAPI is not available.")
@@ -59,6 +98,107 @@ class ModuleApiTestCase(GlobalStateTestCase):
         return patcher.start()
 
 
+class TestTypedModules(ModuleApiTestCase):
+    """
+    GET /module and GET /processor: the installed modules, described by typed models.
+    """
+
+    def setUp(self):
+        super().setUp()
+        data_layer.registered_modules.update(MODULES)
+        data_layer.registered_modules["processors.test.described_1"] = Described
+
+    def test_the_module_list_is_typed(self):
+        spec = self.client.app.openapi()
+        response = spec["paths"]["/api/v1/module"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertEqual("#/components/schemas/ModuleDescription", response["items"]["$ref"])
+        parameter = spec["components"]["schemas"]["ModuleParameter"]["properties"]
+        self.assertIn("ParameterSchema", json.dumps(parameter["schema"]))
+        hub_module = spec["components"]["schemas"]["HubModule"]["properties"]
+        self.assertIn("ModuleParameter", json.dumps(hub_module["parameters"]))
+
+    def test_the_processor_list_is_typed(self):
+        spec = self.client.app.openapi()
+        response = spec["paths"]["/api/v1/processor"]["get"]["responses"]["200"]["content"]["application/json"]
+        self.assertEqual("#/components/schemas/ModuleDescription", response["schema"]["items"]["$ref"])
+
+    def test_the_module_list_keeps_its_shape(self):
+        modules = {m["module_name"]: m for m in self.client.get("/api/v1/module").json()}
+        processor = modules["processors.test.multiplier_1"]
+        self.assertIn("field_requirements", processor)
+        self.assertNotIn("can_be_buffer", processor)
+        factor = next(p for p in processor["parameters"] if p["key"] == "factor")
+        self.assertNotIn("parameters", factor)
+        self.assertNotIn(None, factor["schema"].values())
+        self.assertIn("default", factor)
+
+    def test_the_lists_answer_what_they_did_before(self):
+        """
+        Key for key what `get_all_modules` describes: the models add no key, not even as null.
+        """
+        # The default of a module's id is random.
+        with mock.patch("random.choice", return_value="x"):
+            for path, filters in (("/api/v1/module", {}), ("/api/v1/processor", {"processors": True})):
+                with self.subTest(path=path):
+                    expected = json.loads(json.dumps(utils.plugin_interface.get_all_modules(**filters)))
+                    self.assertEqual(expected, self.client.get(path).json())
+
+        described = next(module for module in expected if module["module_name"] == "processors.test.described_1")
+        limit, mode, entries, labels = described["parameters"][-4:]
+        self.assertEqual({"anyOf": [{"type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 10},
+                                    {"type": "null"}]}, limit["schema"])
+        self.assertEqual({"type": "string", "enum": ["a", "b"]}, mode["schema"])
+        self.assertEqual(["name"], [parameter["key"] for parameter in entries["parameters"]])
+        self.assertEqual({"type": "object", "additionalProperties": True}, labels["schema"])
+
+    def test_odd_metadata_does_not_fail_the_list(self):
+        parameter = ModuleParameter.model_validate(
+            {"key": "a", "required": None, "description": None, "secret": "yes", "parameters": "x", "schema": 5})
+        self.assertEqual((False, "", False, None, None),
+                         (parameter.required, parameter.description, parameter.secret, parameter.parameters,
+                          parameter.schema_))
+
+    def test_odd_module_metadata_does_not_fail_the_list(self):
+        module = ModuleDescription.model_validate(
+            {"module_name": "processors.test.odd_1", "module_type": "processor", "version": "3", "public": None,
+             "author": 5, "email": None, "description": None, "documentation": None, "documentation_html": 1,
+             "deprecated": "no", "third_party_requirements": "requests", "parameters": None,
+             "field_requirements": ["(key value)", 7], "tag_requirements": None})
+        self.assertEqual((1, True, None, None, "", "", "", False, [], [], None, None),
+                         (module.version, module.public, module.author, module.email, module.description,
+                          module.documentation, module.documentation_html, module.deprecated,
+                          module.third_party_requirements, module.parameters, module.field_requirements,
+                          module.tag_requirements))
+
+    def test_a_module_with_odd_metadata_is_listed(self):
+        class Odd(Multiplier):
+            public = "yes"
+            description = None
+            third_party_requirements = None
+
+        data_layer.registered_modules["processors.test.odd_1"] = Odd
+
+        response = self.client.get("/api/v1/module")
+
+        self.assertEqual(response.status_code, 200)
+        odd = next(module for module in response.json() if module["module_name"] == "processors.test.odd_1")
+        self.assertEqual((True, "", []), (odd["public"], odd["description"], odd["third_party_requirements"]))
+
+    def test_a_module_without_a_key_of_a_parameter_is_refused(self):
+        for value in ({}, {"key": None}, {"key": 5}, "a"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    ModuleParameter.model_validate(value)
+
+    def test_a_hub_module_keeps_its_input_flavours(self):
+        entries = TypeAdapter(list[ModuleParameterEntry]).validate_python([{"InputModule": [{"key": "a"}]},
+                                                                           {"key": "b"}])
+        self.assertEqual([InputModuleParameters, ModuleParameter], [type(entry) for entry in entries])
+        self.assertEqual({"InputModule": [{"key": "a", "data_type": "str", "required": False, "category": "basic",
+                                           "description": "", "secret": False, "default": None, "dynamic": False}]},
+                         entries[0].model_dump(mode="json", by_alias=True))
+
+
 class TestSearchHub(ModuleApiTestCase):
     """
     GET /module/hub: the hub's modules this app could download.
@@ -70,7 +210,7 @@ class TestSearchHub(ModuleApiTestCase):
         response = self.client.get("/api/v1/module/hub", params={"search_keywords": "collector"})
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), [FOUND])
+        self.assertEqual(response.json(), [dict(FOUND, parameters=[INTERVAL])])
         search.assert_called_once_with(search_keywords="collector")
 
     def test_without_a_token_of_the_hub_nothing_is_searched(self):

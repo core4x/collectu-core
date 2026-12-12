@@ -31,6 +31,10 @@ except ImportError:
     # rather than this repository's.
     api_available = False
 
+if api_available:
+    # Outside the try: a checked out interface without the model is a failure, not a reason to skip.
+    from interface.api_v1.routers.schemas import ConfigurationOptions
+
 PIPELINE: list[dict] = [module_config("source", "inputs.test.source_1.variable", links=["collector"]),
                         module_config("collector", "outputs.test.collector_1")]
 """A source linked to an output."""
@@ -151,6 +155,48 @@ class TestStart(ApiTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual([module["id"] for module in response.json()["modules"]], ["collector"])
         self.assertTrue(wait_for(lambda: "collector" in self.pipeline.modules))
+
+
+class TestOptions(ApiTestCase):
+    """
+    GET /configuration/options: the values a module suggests for its parameters.
+    """
+
+    def _options(self, module_name: str) -> dict:
+        response = self.client.get("/api/v1/configuration/options",
+                                   params={"module_name": module_name, "input_module_id": ""})
+        self.assertEqual(response.status_code, 200)
+        return response.json()
+
+    def test_the_options_are_typed(self):
+        spec = self.client.app.openapi()
+        response = spec["paths"]["/api/v1/configuration/options"]["get"]["responses"]["200"]["content"]
+        self.assertEqual("#/components/schemas/ConfigurationOptions", response["application/json"]["schema"]["$ref"])
+
+    def test_the_options_drop_what_is_no_list_of_values(self):
+        options = ConfigurationOptions.model_validate(
+            {"options": {"a": ["x", 1, None, {"b": 1}], "b": "text"}, "show_warning": False})
+        self.assertEqual({"a": ["x", 1]}, options.options)
+
+    def test_options_which_are_no_mapping_are_empty(self):
+        for options in (None, ["a"], "text"):
+            with self.subTest(options=options):
+                self.assertEqual({}, ConfigurationOptions.model_validate(
+                    {"options": options, "show_warning": True}).options)
+
+    def test_an_unknown_module_has_no_options(self):
+        self.assertEqual({"options": {}, "show_warning": False}, self._options("processors.test.missing_1"))
+
+    def test_the_options_of_a_module_are_answered_as_values(self):
+        class Suggesting(Collector):
+            @staticmethod
+            def get_config_data(input_module_instance=None):
+                return {"mode": ["fast", 2, 0.5, True, None, ["nested"]], "path": "/tmp", "levels": ("low", "high")}
+
+        data_layer.registered_modules["outputs.test.suggesting_1"] = Suggesting
+
+        self.assertEqual({"options": {"mode": ["fast", 2, 0.5, True], "levels": ["low", "high"]},
+                          "show_warning": False}, self._options("outputs.test.suggesting_1"))
 
 
 class TestLogs(ApiTestCase):
