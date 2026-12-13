@@ -136,6 +136,35 @@ class TestToJson(unittest.TestCase):
         self.assertEqual((fields["mask"], fields["score"], fields["count"]), ([[0.0, 0.0], [0.0, 0.0]], 0.1, 3))
 
 
+class TestDataToJson(unittest.TestCase):
+    """
+    models.Data.to_json: the data object as JSON, as models.to_json writes it.
+    """
+
+    def test_writes_the_data_object_with_its_keys_in_order(self):
+        time = datetime.datetime(2026, 12, 13, 8, 30, tzinfo=datetime.timezone.utc)
+        data = models.Data(measurement="camera", fields={"count": 3, "raw": b"\x00\xff"}, tags={"line": "1"},
+                           time=time)
+        self.assertEqual(data.to_json(), '{"measurement": "camera", "fields": {"count": 3, "raw": "AP8="}, '
+                                         '"time": "2026-12-13T08:30:00+00:00", "tags": {"line": "1"}}')
+
+    def test_writes_an_image_as_base64_jpeg(self):
+        data = models.Data(measurement="camera", fields={"image": _Array((2, 2, 3))})
+        with mock.patch.dict(sys.modules, {"cv2": _opencv()}):
+            self.assertEqual(json.loads(data.to_json())["fields"],
+                             {"image": base64.b64encode(b"\xff\xd8\xff jpeg").decode()})
+
+    def test_leaves_out_what_a_module_set_on_the_object(self):
+        data = models.Data(measurement="m")
+        data.note = "set by a module"
+        self.assertEqual(sorted(json.loads(data.to_json())), ["fields", "measurement", "tags", "time"])
+
+    def test_passes_the_arguments_of_json_dumps_on(self):
+        data = models.Data(measurement="ä", time=datetime.datetime(2026, 12, 13))
+        self.assertEqual(data.to_json(ensure_ascii=False, sort_keys=True),
+                         '{"fields": {}, "measurement": "ä", "tags": {}, "time": "2026-12-13T00:00:00"}')
+
+
 class TestEncodeImage(unittest.TestCase):
     """
     models.encode_image: an image as file, for the outputs which store or send it as such.

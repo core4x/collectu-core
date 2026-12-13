@@ -5,6 +5,9 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+# Internal imports.
+from models.serialization import to_json
+
 
 @dataclass
 class Data:
@@ -27,6 +30,17 @@ class Data:
                       required=False),
         default_factory=dict)
 
+    def to_json(self, **kwargs) -> str:
+        """
+        The data object as JSON, as `models.to_json` writes it: an image as base64 JPEG, bytes as base64, numpy numbers
+        as numbers, times in ISO 8601. What a module set on the object besides its keys is left out.
+
+        :param kwargs: The arguments of json.dumps, e.g. `indent`.
+        :returns: The JSON.
+        :raises TypeError: If an image can not be encoded.
+        """
+        return to_json({"measurement": self.measurement, "fields": self.fields, "time": self.time, "tags": self.tags},
+                       **kwargs)
 
 
 @dataclass
