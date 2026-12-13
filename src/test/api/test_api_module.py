@@ -397,6 +397,55 @@ class TestModuleData(ModuleApiTestCase):
         self.assertEqual("pressure", last_data["measurement"])
         self.assertNotIn("tags", last_data)
 
+    def _put_data(self, module_id, **data):
+        last_data = models.Data(measurement="pressure", fields={"value": 1})
+        for name, value in data.items():
+            setattr(last_data, name, value)
+        self.put(module_id, SimpleNamespace(
+            configuration=models.ProcessorModule(id=module_id, module_name="processors.test.module_1"),
+            last_data=last_data))
+        self.addCleanup(utils.logging._last_log_of.pop, module_id, None)
+
+    def test_a_key_which_is_no_string_is_served_as_one(self):
+        """
+        `{1: 2, "a": 3}` was served as `{"1": 2, "a": 3}`: the key must not drop the whole fields (or tags).
+        """
+        self._put_data("keys", fields={1: 2, "a": 3}, tags={2: "x", "b": "y"})
+        response = self.client.get("/api/v1/module/data/keys")
+        self.assertEqual(200, response.status_code, response.text)
+        last_data = response.json()["last_data"]
+        self.assertEqual({"1": 2, "a": 3}, last_data["fields"])
+        self.assertEqual({"2": "x", "b": "y"}, last_data["tags"])
+        if JSONSCHEMA_AVAILABLE:
+            assert_matches_its_schema(self.client.app.openapi(), "/api/v1/module/data/{id}", "get",
+                                      response.json())
+
+    def test_the_schema_of_fields_and_tags_stays_an_open_object(self):
+        schema = self.client.app.openapi()["components"]["schemas"]["ModuleDataObject"]["properties"]
+        for name in ("fields", "tags"):
+            self.assertIn({"additionalProperties": True, "type": "object"}, schema[name]["anyOf"])
+
+    def test_an_epoch_time_is_served_unchanged(self):
+        """
+        A module may pass a time through which is no ISO string (the old route served `1734080000.5` as it was).
+        """
+        for time in (1734080000, 1734080000.5):
+            with self.subTest(time=time):
+                self._put_data("epoch", time=time)
+                response = self.client.get("/api/v1/module/data/epoch")
+                self.assertEqual(200, response.status_code, response.text)
+                served = response.json()["last_data"]["time"]
+                self.assertEqual(time, served)
+                self.assertIs(type(time), type(served))
+                if JSONSCHEMA_AVAILABLE:
+                    assert_matches_its_schema(self.client.app.openapi(), "/api/v1/module/data/{id}", "get",
+                                              response.json())
+
+    def test_a_bool_is_no_time(self):
+        self._put_data("flag", time=True)
+        last_data = self.client.get("/api/v1/module/data/flag").json()["last_data"]
+        self.assertNotIn("time", last_data)
+
     @unittest.skipUnless(JSONSCHEMA_AVAILABLE, "jsonschema is not installed.")
     def test_module_data_matches_its_schema(self):
         self._put_odd()
