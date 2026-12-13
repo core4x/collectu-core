@@ -1,13 +1,17 @@
 """
 Who submitted user input, as told to a module which asks for it - e.g. an approval step recording who approved.
 """
+import json
 import os
 import types
 import unittest
 from unittest import mock
 
 # Internal imports.
-from test.helpers import GlobalStateTestCase
+from test.helpers import GlobalStateTestCase, JSONSCHEMA_AVAILABLE, assert_matches_its_schema
+
+# Third party imports.
+from pydantic_core import to_jsonable_python
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -46,6 +50,102 @@ class DoesNotAsk:
 
     def store_data(self, data):
         self.received.append(data)
+
+
+class Opaque:
+    """A value JSON cannot hold, as a dynamic variable may give a field."""
+
+    def __str__(self):
+        return "opaque"
+
+
+def _field(key, value, **flags) -> types.SimpleNamespace:
+    """A field of a user input module's configuration; a flag not given has the module's default."""
+    return types.SimpleNamespace(key=key, value=value,
+                                 **{"is_field": True, "editable": True, "required": False, "data_type": "str", **flags})
+
+
+def _user_input(fields, **configuration) -> types.SimpleNamespace:
+    """A user input module as the masks read it: its configuration, and a `_dyn` that hands back what it is given."""
+    return types.SimpleNamespace(
+        configuration=types.SimpleNamespace(module_name="inputs.general.user_input_1.variable", fields=fields,
+                                            **configuration),
+        _dyn=lambda input_data, data_type=None: input_data)
+
+
+@unittest.skipUnless(api_available, "The interface submodule or FastAPI is not available.")
+class TestInputMasks(GlobalStateTestCase):
+    """
+    GET /user_input: the forms of the user input modules, described by a typed model.
+    """
+
+    def setUp(self):
+        super().setUp()
+        os.environ["API_AUTHENTICATION"] = "0"
+        app = FastAPI()
+        app.include_router(api_router, prefix="/api/v1")
+        app.state.pipeline = self.pipeline
+        self.client = TestClient(app, base_url="https://testserver")
+        self.put("temperature", _user_input(
+            [_field("measured", 21.5, required=True, data_type="float"),
+             _field("sensor", "pt100", is_field=False, editable=False)],
+            name="Temperature", dashboard="Plant", width=4, height=0, dashboard_column=6, dashboard_row=None,
+            start_priority=1, active=True, measurement="temperature"))
+        # A version of the module predating the card position, the measurement and the required flag of a field.
+        self.put("batch", _user_input([types.SimpleNamespace(key="batch", value="", editable=True, data_type="str")],
+                                      name="Batch", dashboard="Plant", width=3, height=0, start_priority=0, active=True))
+        # Not a user input module: no mask.
+        self.put("source", types.SimpleNamespace(
+            configuration=types.SimpleNamespace(module_name="inputs.test.source_1.variable")))
+
+    def _masks(self) -> dict[str, dict]:
+        response = self.client.get("/api/v1/user_input")
+        self.assertEqual(200, response.status_code, response.text)
+        return {mask["module_id"]: mask for mask in response.json()}
+
+    def test_the_masks_are_typed(self):
+        spec = self.client.app.openapi()
+        schema = spec["paths"]["/api/v1/user_input"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertEqual("#/components/schemas/UserInputMask", schema["items"]["$ref"])
+        self.assertIn("UserInputField",
+                      json.dumps(spec["components"]["schemas"]["UserInputMask"]["properties"]["fields"]))
+
+    def test_the_masks_answer_what_they_did_before(self):
+        """
+        Key for key what `input_masks` builds: the model adds no key, not even as null.
+        """
+        expected = to_jsonable_python(user_input.input_masks(self.pipeline))
+        self.assertEqual(["temperature", "batch"], [mask["module_id"] for mask in expected])
+        self.assertEqual(expected, self.client.get("/api/v1/user_input").json())
+
+    def test_a_mask_predating_the_position_has_none(self):
+        """
+        The dashboard offers to move a card only if its mask has the position keys - null while it has no position.
+        """
+        masks = self._masks()
+        self.assertNotIn("dashboard_column", masks["batch"])
+        self.assertNotIn("dashboard_row", masks["batch"])
+        self.assertEqual({"dashboard_column": 6, "dashboard_row": None},
+                         {key: masks["temperature"][key] for key in ("dashboard_column", "dashboard_row")})
+
+    def test_odd_values_do_not_fail_the_masks(self):
+        """
+        A value JSON cannot hold is served as its str(); a width of the wrong type is left out.
+        """
+        self.put("odd", _user_input([_field("note", Opaque()), _field(None, 1)], name="Odd", dashboard="Plant",
+                                    width="wide", height=0, start_priority=0, active=True))
+        odd = self._masks()["odd"]
+        self.assertNotIn("width", odd)
+        self.assertEqual([{"key": "note", "value": "opaque", "editable": True, "required": False, "type": "str"},
+                          {"key": None, "value": 1, "editable": True, "required": False, "type": "str"}],
+                         odd["fields"])
+
+    @unittest.skipUnless(JSONSCHEMA_AVAILABLE, "jsonschema is not installed.")
+    def test_the_masks_match_their_schema(self):
+        self.put("odd", _user_input([_field("note", Opaque())], name="Odd", dashboard="Plant", width="wide",
+                                    height=0, start_priority=0, active=True))
+        assert_matches_its_schema(self.client.app.openapi(), "/api/v1/user_input", "get",
+                                  self.client.get("/api/v1/user_input").json())
 
 
 @unittest.skipUnless(api_available, "The interface submodule or FastAPI is not available.")

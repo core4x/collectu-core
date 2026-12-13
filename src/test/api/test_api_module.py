@@ -2,6 +2,7 @@
 The routes about modules: the installed ones as the editor reads them, and the ones which reach the hub - what the
 editor may offer to download, and whether it should.
 """
+import datetime
 import json
 import os
 import unittest
@@ -14,13 +15,15 @@ from unittest import mock
 import data_layer
 import models
 import utils.hub_connection
+import utils.logging
 import utils.plugin_interface
 from models.validations import OneOf, Range
-from test.helpers import MODULES, GlobalStateTestCase, Multiplier
+from test.helpers import MODULES, GlobalStateTestCase, Multiplier, JSONSCHEMA_AVAILABLE, assert_matches_its_schema
 
 # Third party imports.
 import requests
 from pydantic import TypeAdapter
+from pydantic_core import to_jsonable_python
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -30,6 +33,7 @@ try:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
+    import interface.api_v1.routers.v1.module as module_router
     from interface.api_v1.routers.v1 import api_router
 
     api_available = True
@@ -321,16 +325,36 @@ class TestCapabilities(ModuleApiTestCase):
         self.assertFalse(self._auto_download())
 
 
+class Opaque:
+    """A value JSON cannot hold, as a module may put one into a data object."""
+
+    def __str__(self):
+        return "opaque"
+
+
 class TestModuleData(ModuleApiTestCase):
     """
-    What a running module passed on last, as the module data routes answer it.
+    What a running module passed on last, and its last log, as the module data routes answer them.
     """
 
     def setUp(self):
         super().setUp()
         self.put("source", SimpleNamespace(
             configuration=models.ProcessorModule(id="source", module_name="processors.test.module_1"),
-            last_data=models.Data(measurement="pressure", fields={"value": 7})))
+            last_data=models.Data(measurement="pressure", fields={"value": 7}, tags={"line": "1"},
+                                  time=datetime.datetime(2026, 12, 13, 10, tzinfo=datetime.timezone.utc))))
+        utils.logging._last_log_of["source"] = models.Data(
+            measurement="Logs", fields={"level": "INFO", "message": "Started.", "name": "source", "module": "pipeline"},
+            tags={"level": "INFO", "hostname": "edge-1", "name": "source", "module": "pipeline"},
+            time=datetime.datetime(2026, 12, 13, 9, tzinfo=datetime.timezone.utc))
+        self.addCleanup(utils.logging._last_log_of.pop, "source", None)
+        self.addCleanup(utils.logging._last_log_of.pop, "odd", None)
+
+    def _put_odd(self):
+        odd = models.Data(measurement="pressure", fields={"value": Opaque(), "raw": b"\xff"})
+        odd.tags = "not a dict"
+        self.put("odd", SimpleNamespace(
+            configuration=models.ProcessorModule(id="odd", module_name="processors.test.module_1"), last_data=odd))
 
     def test_the_data_of_a_module_is_its_last_data(self):
         body = self.client.get("/api/v1/module/data/source").json()
@@ -341,6 +365,45 @@ class TestModuleData(ModuleApiTestCase):
         body = self.client.get("/api/v1/module/data").json()
 
         self.assertEqual([entry["last_data"]["fields"] for entry in body], [{"value": 7}])
+
+    def test_module_data_is_typed(self):
+        properties = self.client.app.openapi()["components"]["schemas"]["ModuleData"]["properties"]
+        self.assertEqual("#/components/schemas/ModuleDataObject", properties["last_data"]["$ref"])
+        self.assertEqual("#/components/schemas/ModuleDataObject", properties["last_log"]["$ref"])
+
+    def test_module_data_answers_what_it_did_before(self):
+        """
+        Key for key what `_module_data` builds, as the untyped dicts were served.
+        """
+        expected = to_jsonable_python({"id": "source", **module_router._module_data("source", self.instance("source"))})
+        self.assertEqual(expected, self.client.get("/api/v1/module/data/source").json())
+        self.assertEqual([expected], self.client.get("/api/v1/module/data").json())
+
+    def test_a_module_without_data_answers_empty_objects(self):
+        self.put("idle", SimpleNamespace(
+            configuration=models.ProcessorModule(id="idle", module_name="processors.test.module_1"), last_data=None))
+        body = self.client.get("/api/v1/module/data/idle").json()
+        self.assertEqual(({}, {}), (body["last_data"], body["last_log"]))
+
+    def test_odd_module_data_does_not_fail_the_answer(self):
+        """
+        A value JSON cannot hold is served as its str(), as the data stream sends it; tags that are no dict are left out.
+        """
+        self._put_odd()
+        response = self.client.get("/api/v1/module/data/odd")
+        self.assertEqual(200, response.status_code, response.text)
+        last_data = response.json()["last_data"]
+        self.assertEqual({"value": "opaque", "raw": "b'\\xff'"}, last_data["fields"])
+        self.assertEqual("pressure", last_data["measurement"])
+        self.assertNotIn("tags", last_data)
+
+    @unittest.skipUnless(JSONSCHEMA_AVAILABLE, "jsonschema is not installed.")
+    def test_module_data_matches_its_schema(self):
+        self._put_odd()
+        spec = self.client.app.openapi()
+        assert_matches_its_schema(spec, "/api/v1/module/data", "get", self.client.get("/api/v1/module/data").json())
+        assert_matches_its_schema(spec, "/api/v1/module/data/{id}", "get",
+                                  self.client.get("/api/v1/module/data/odd").json())
 
 
 class TestModuleCode(ModuleApiTestCase):

@@ -12,6 +12,7 @@ modules use, a variable module produces data, a tag module enriches it, a proces
 is where it ends. Their data is produced by the test, through `emit`, rather than on a schedule of their own.
 """
 import collections
+import importlib.util
 import logging.handlers
 import os
 import tempfile
@@ -63,6 +64,27 @@ def wait_for(predicate, timeout: float = TIMEOUT) -> bool:
             return False
         time.sleep(0.01)
     return True
+
+
+JSONSCHEMA_AVAILABLE: bool = importlib.util.find_spec("jsonschema") is not None
+"""jsonschema comes with fastmcp, an optional requirement of the interface submodule."""
+
+
+def assert_matches_its_schema(spec: dict, path: str, method: str, body: Any) -> None:
+    """
+    Fail unless a body matches what the OpenAPI document says the route answers with 200 - what an mcp client checks a
+    tool's answer against.
+
+    :param spec: The OpenAPI document of the app (`app.openapi()`).
+    :param path: The path as the document names it, e.g. "/api/v1/module/data/{id}".
+    :param method: The method, lower case.
+    :param body: The answer, parsed from JSON.
+    :raises jsonschema.ValidationError: If it does not match.
+    """
+    import jsonschema
+
+    schema = spec["paths"][path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+    jsonschema.Draft202012Validator({**schema, "components": spec["components"]}).validate(body)
 
 
 def records_reaching_the_app(test: unittest.TestCase, name: str) -> list[logging.LogRecord]:
