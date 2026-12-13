@@ -75,6 +75,14 @@ class TestToJson(unittest.TestCase):
             with self.assertRaisesRegex(TypeError, "Could not encode"):
                 models.to_json([_Array((2, 2, 3))])
 
+    def test_an_error_of_opencv_is_a_type_error(self):
+        def imencode(extension, image, parameters):
+            raise RuntimeError("(-215:Assertion failed) !image.empty() in function 'imencode'")
+
+        with mock.patch.dict(sys.modules, {"cv2": SimpleNamespace(imencode=imencode, IMWRITE_JPEG_QUALITY=1)}):
+            with self.assertRaisesRegex(TypeError, "Could not encode the image .*Assertion failed"):
+                models.to_json([_Array((2, 2, 3))])
+
     def test_other_arrays_become_lists(self):
         # Numbers of another type, or of more channels, are no image: JPEG would ruin them.
         for array in (_Array((2, 2), "float32", [[0.5, 1.0], [1.5, 2.0]]), _Array((3,), "uint8", [1, 2, 3]),

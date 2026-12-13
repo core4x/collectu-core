@@ -51,7 +51,10 @@ def encode_image(image: Any, extension: str = ".jpg", quality: int = JPEG_QUALIT
         raise TypeError("An image ({0}) can not be encoded without OpenCV: put "
                         "processors.image_processing.encode_image_1 in front of the module.".format(_describe(image)))
     parameters = [cv2.IMWRITE_JPEG_QUALITY, int(quality)] if extension.lower() in (".jpg", ".jpeg") else []
-    success, encoded = cv2.imencode(extension, image, parameters)
+    try:
+        success, encoded = cv2.imencode(extension, image, parameters)
+    except Exception as e:
+        raise TypeError("Could not encode the image ({0}) as '{1}': {2}".format(_describe(image), extension, str(e)))
     if not success:
         raise TypeError("Could not encode the image ({0}) as '{1}'.".format(_describe(image), extension))
     return encoded.tobytes()

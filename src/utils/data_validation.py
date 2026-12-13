@@ -10,6 +10,9 @@ import functools
 import operator
 from typing import Callable, Tuple, Union, List, Dict, Any
 
+# Internal imports.
+import models.serialization
+
 OPERATORS: Dict[str, Callable[[Any, Any], bool]] = {
     '==': operator.eq,
     '!=': operator.ne,
@@ -37,13 +40,8 @@ reads and writes one: height x width, or height x width x channels (see `is_imag
 """
 
 
-def is_image(value: Any) -> bool:
-    """
-    Whether a value is an image: an array of two or three dimensions, such as a numpy array - known by its `dtype` and
-    `shape`, since the Core does not require numpy.
-    """
-    shape = getattr(value, "shape", None)
-    return hasattr(value, "dtype") and isinstance(shape, tuple) and len(shape) in (2, 3)
+# The type `image`: what OpenCV encodes as an image, so a module requiring one gets what it can encode.
+is_image = models.serialization.is_image
 
 Check = Callable[[dict], Tuple[bool, List[str]]]
 """A compiled expression or requirement: whether a data object fulfils it, and the messages saying why not."""

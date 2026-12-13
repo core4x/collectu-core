@@ -139,6 +139,9 @@ class TestRequirementLanguage(unittest.TestCase):
         self.assertTrue(_valid({"image": FakeImage((4, 6, 3))}, "(key image with image)"))
         self.assertTrue(_valid({"image": FakeImage((4, 6))}, "(key image with image)"))
         self.assertFalse(_valid({"image": FakeImage((4,))}, "(key image with image)"))
+        # Numbers of another type, or of more channels, are no image: OpenCV does not encode them as one.
+        self.assertFalse(_valid({"image": FakeImage((4, 6, 3), "float32")}, "(key image with image)"))
+        self.assertFalse(_valid({"image": FakeImage((4, 6, 2))}, "(key image with image)"))
         self.assertFalse(_valid({"image": "aGVsbG8="}, "(key image with image)"))
         self.assertTrue(_valid({"image": "a path"}, "(key image with str/image)"))
         self.assertTrue(_valid({"images": [FakeImage(), FakeImage((2, 2))]}, "(key images with images)"))
