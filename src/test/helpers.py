@@ -474,3 +474,19 @@ class AppTestCase(GlobalStateTestCase):
         with open(path, "w", encoding="utf-8") as file:
             file.write(content)
         return path
+
+
+class FakeImage:
+    """
+    An image as a module passes it on - a numpy array of height x width x channels - without numpy, which the Core does
+    not require: known by its `dtype` and `shape`, and, like a numpy array, refusing to say whether it equals another.
+    """
+
+    def __init__(self, shape: tuple = (1080, 1920, 3), dtype: str = "uint8"):
+        self.shape = shape
+        self.dtype = dtype
+
+    def __eq__(self, other):
+        raise ValueError("The truth value of an array with more than one element is ambiguous.")
+
+    __hash__ = object.__hash__

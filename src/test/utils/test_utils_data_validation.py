@@ -4,6 +4,7 @@ from pathlib import Path
 
 # Internal imports.
 import utils.data_validation
+from test.helpers import FakeImage
 
 
 class TestUtilsDataValidation(unittest.TestCase):
@@ -133,6 +134,15 @@ class TestRequirementLanguage(unittest.TestCase):
         self.assertTrue(_valid(data, "((key a with str) or ((key b with str) and (keys == 2)))"))
         self.assertFalse(_valid(data, "((key a with str) or ((key b with str) and (keys == 3)))"))
         self.assertTrue(_valid(data, "(not (key a with str))"))
+
+    def test_an_image_is_an_array_of_two_or_three_dimensions(self):
+        self.assertTrue(_valid({"image": FakeImage((4, 6, 3))}, "(key image with image)"))
+        self.assertTrue(_valid({"image": FakeImage((4, 6))}, "(key image with image)"))
+        self.assertFalse(_valid({"image": FakeImage((4,))}, "(key image with image)"))
+        self.assertFalse(_valid({"image": "aGVsbG8="}, "(key image with image)"))
+        self.assertTrue(_valid({"image": "a path"}, "(key image with str/image)"))
+        self.assertTrue(_valid({"images": [FakeImage(), FakeImage((2, 2))]}, "(key images with images)"))
+        self.assertFalse(_valid({"images": [FakeImage(), "aGVsbG8="]}, "(key images with images)"))
 
     def test_a_named_key_has_to_exist(self):
         self.assertTrue(_valid({"a": 1}, "(key a)"))

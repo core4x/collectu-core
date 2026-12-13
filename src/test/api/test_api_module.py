@@ -18,7 +18,7 @@ import utils.hub_connection
 import utils.logging
 import utils.plugin_interface
 from models.validations import OneOf, Range
-from test.helpers import MODULES, GlobalStateTestCase, Multiplier, JSONSCHEMA_AVAILABLE, assert_matches_its_schema
+from test.helpers import MODULES, FakeImage, GlobalStateTestCase, Multiplier, JSONSCHEMA_AVAILABLE, assert_matches_its_schema
 
 # Third party imports.
 import requests
@@ -351,7 +351,7 @@ class TestModuleData(ModuleApiTestCase):
         self.addCleanup(utils.logging._last_log_of.pop, "odd", None)
 
     def _put_odd(self):
-        odd = models.Data(measurement="pressure", fields={"value": Opaque(), "raw": b"\xff"})
+        odd = models.Data(measurement="pressure", fields={"value": Opaque(), "raw": b"\xff", "image": FakeImage()})
         odd.tags = "not a dict"
         self.put("odd", SimpleNamespace(
             configuration=models.ProcessorModule(id="odd", module_name="processors.test.module_1"), last_data=odd))
@@ -393,7 +393,8 @@ class TestModuleData(ModuleApiTestCase):
         response = self.client.get("/api/v1/module/data/odd")
         self.assertEqual(200, response.status_code, response.text)
         last_data = response.json()["last_data"]
-        self.assertEqual({"value": "opaque", "raw": "b'\\xff'"}, last_data["fields"])
+        self.assertEqual({"value": "opaque", "raw": "<1 B of binary data>", "image": "<FakeImage uint8 1080x1920x3>"},
+                         last_data["fields"])
         self.assertEqual("pressure", last_data["measurement"])
         self.assertNotIn("tags", last_data)
 

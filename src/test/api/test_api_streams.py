@@ -17,7 +17,7 @@ import data_layer
 import models
 import utils.logging
 from metrics import metrics_registry
-from test.helpers import GlobalStateTestCase
+from test.helpers import FakeImage, GlobalStateTestCase
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -131,6 +131,21 @@ class TestModuleDataStream(StreamTestCase):
         self.assertLess(took, self.PUSHED_WITHIN)
         self.assertIn('"value": 7', sent[0])
         self.assertIn('"value": 8', sent[1])
+
+    def test_new_images_of_a_module_are_sent_as_what_they_are(self):
+        """
+        An image is a numpy array, whose `==` does not tell: comparing the data of a module with the last one sent raised,
+        and ended the stream.
+        """
+        def pass_on_an_image():
+            self.source.last_data = models.Data(measurement="camera", fields={"image": FakeImage((2, 4, 3))})
+            self.pipeline.data_changes.changed()
+
+        pass_on_an_image()
+        sent, took = _first(module.data_stream_generator(_Open(), self.pipeline, "source"), 2,
+                            after_first=lambda: _later(pass_on_an_image))
+
+        self.assertIn('"image": "<FakeImage uint8 2x4x3>"', sent[1])
 
     def test_a_new_log_of_a_module_is_sent_at_once(self):
         record = _log_record("collectu.processors.test.module_1.source", "Overloaded.")

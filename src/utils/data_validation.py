@@ -30,8 +30,20 @@ would make that a remote code execution path.
 """
 
 DATA_TYPES: tuple[str, ...] = ("str", "bool", "int", "float", "number", "list",
-                               "strs", "bools", "ints", "floats", "numbers")
-"""The data types a 'key ... with <type>' expression may name, several joined by '/'."""
+                               "strs", "bools", "ints", "floats", "numbers", "image", "images")
+"""
+The data types a 'key ... with <type>' expression may name, several joined by '/'. An `image` is an array as OpenCV
+reads and writes one: height x width, or height x width x channels (see `is_image`).
+"""
+
+
+def is_image(value: Any) -> bool:
+    """
+    Whether a value is an image: an array of two or three dimensions, such as a numpy array - known by its `dtype` and
+    `shape`, since the Core does not require numpy.
+    """
+    shape = getattr(value, "shape", None)
+    return hasattr(value, "dtype") and isinstance(shape, tuple) and len(shape) in (2, 3)
 
 Check = Callable[[dict], Tuple[bool, List[str]]]
 """A compiled expression or requirement: whether a data object fulfils it, and the messages saying why not."""
@@ -109,14 +121,20 @@ def _type_check(data_type: str) -> Callable[[Any], bool]:
     if "number" in names:
         scalar |= {"int", "float"}
     any_list = "list" in names
+    image = "image" in names
+    image_list = "images" in names
     item_types = [{"int", "float"} if name == "numbers" else {name[:-1]}
                   for name in names if name in ("strs", "bools", "ints", "floats", "numbers")]
 
     def check(value: Any) -> bool:
         if type(value).__name__ in scalar:
             return True
+        if image and is_image(value):
+            return True
         if isinstance(value, list):
             if any_list:
+                return True
+            if image_list and all(is_image(item) for item in value):
                 return True
             for allowed in item_types:
                 if all(type(item).__name__ in allowed for item in value):
