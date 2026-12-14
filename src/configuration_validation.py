@@ -94,7 +94,14 @@ def deserialize(cls, data: dict):
     valid_keys = {f.name for f in dataclasses.fields(cls)}
     unknown = set(data) - valid_keys
     for key in unknown:
-        logger.warning(f"Unknown key '{key}' in configuration for module '{data.get('id', '-')}' - ignoring.")
+        details = []
+        module_name = data.get('module_name')
+        name = data.get('name')
+        if module_name:
+            details.append(str(module_name))
+        if name:
+            details.append(f"'{name}'")
+        logger.warning(f"Unknown key '{key}' in configuration for module '{data.get('id', '-')}' ({', '.join(details)}) - ignoring.")
     return cls(**{k: v for k, v in data.items() if k in valid_keys})
 
 
