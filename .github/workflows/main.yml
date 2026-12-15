@@ -224,7 +224,7 @@ jobs:
           provenance: mode=max
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v4
+        uses: sigstore/cosign-installer@v4.1.4
 
       # Keyless: cosign gets a certificate from Sigstore's Fulcio for the identity of this
       # workflow on main, valid for minutes, and records the signature in the public transparency
@@ -303,7 +303,7 @@ jobs:
         uses: oras-project/setup-oras@v2
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v4
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Install helm
         uses: azure/setup-helm@v5
