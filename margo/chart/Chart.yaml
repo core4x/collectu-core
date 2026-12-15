@@ -1,0 +1,21 @@
+apiVersion: v2
+name: collectu-core
+description: Collectu Core - no-code data collection, processing and storage for the industrial edge.
+type: application
+# Both set by the release workflow (job margo-package) when it packages the chart: version to the
+# release without its `v`, as Margo requires, appVersion to the release tag.
+version: 0.0.0
+appVersion: "0.0.0"
+home: https://collectu.de
+sources:
+  - https://github.com/core4x/collectu-core
+icon: https://raw.githubusercontent.com/core4x/collectu-core/main/margo/resources/icon.png
+maintainers:
+  - name: Collectu GmbH
+    email: info@collectu.de
+    url: https://collectu.de
+keywords:
+  - iiot
+  - data-collection
+  - no-code
+  - margo

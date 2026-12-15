@@ -5,8 +5,10 @@
 # requires. It packs this file, the files under resources/ and the license into the Application
 # Package and pushes it to ghcr.io/core4x/margo/collectu-core, tagged with that version.
 #
-# Every parameter is an environment variable of compose.yaml, which overrides the setting of the
-# same name in settings.ini.
+# Every setting of settings.ini is a parameter: an environment variable of compose.yaml, and a value
+# under env (secretEnv for passwords and tokens) of the Helm chart in chart/. A few parameters are
+# for Kubernetes alone. The parameters, compose.yaml's environment and chart/values.yaml are
+# generated together from one table, so they always name the same settings.
 apiVersion: v1
 id: de-collectu-core
 metadata:
@@ -51,141 +53,238 @@ deploymentProfiles:
                 - property: /architecture
                   operator: In
                   values: ["amd64", "arm64", "arm"]
+  - key: margo.org/deployment/helm
+    id: de-collectu-core-helm
+    description: Collectu Core as a single pod with its configuration, data, logs and modules on one persistent volume.
+    components:
+      - name: collectu-core-chart
+        properties:
+          repository: oci://ghcr.io/core4x/margo/charts/collectu-core
+          revision: 0.0.0
+          wait: true
+          # The first start clones the interface and installs the modules' requirements.
+          timeout: 6m0s
+    placementConstraints:
+      - matchExpressions:
+          - key: margo.org/resource/cpu
+            property: /cpus
+            operator: ContainsAny
+            itemSelector:
+              matchExpressions:
+                - property: /architecture
+                  operator: In
+                  values: ["amd64", "arm64", "arm"]
 
 parameters:
   appDescription:
     targets:
       - pointer: APP_DESCRIPTION
         components: ["collectu-core"]
+      - pointer: env.APP_DESCRIPTION
+        components: ["collectu-core-chart"]
   config:
     value: "configuration.yml"
     targets:
       - pointer: CONFIG
         components: ["collectu-core"]
+      - pointer: env.CONFIG
+        components: ["collectu-core-chart"]
   autoStart:
     value: 1
     targets:
       - pointer: AUTO_START
         components: ["collectu-core"]
+      - pointer: env.AUTO_START
+        components: ["collectu-core-chart"]
   autoInstall:
     value: 1
     targets:
       - pointer: AUTO_INSTALL
         components: ["collectu-core"]
+      - pointer: env.AUTO_INSTALL
+        components: ["collectu-core-chart"]
   initialDownload:
     value: 1
     targets:
       - pointer: INITIAL_DOWNLOAD
         components: ["collectu-core"]
+      - pointer: env.INITIAL_DOWNLOAD
+        components: ["collectu-core-chart"]
   autoDownload:
     value: 1
     targets:
       - pointer: AUTO_DOWNLOAD
         components: ["collectu-core"]
+      - pointer: env.AUTO_DOWNLOAD
+        components: ["collectu-core-chart"]
   packageInstaller:
     value: "uv"
     targets:
       - pointer: PACKAGE_INSTALLER
         components: ["collectu-core"]
+      - pointer: env.PACKAGE_INSTALLER
+        components: ["collectu-core-chart"]
   enterprise:
     targets:
       - pointer: ENTERPRISE
         components: ["collectu-core"]
+      - pointer: env.ENTERPRISE
+        components: ["collectu-core-chart"]
   site:
     targets:
       - pointer: SITE
         components: ["collectu-core"]
+      - pointer: env.SITE
+        components: ["collectu-core-chart"]
   area:
     targets:
       - pointer: AREA
         components: ["collectu-core"]
+      - pointer: env.AREA
+        components: ["collectu-core-chart"]
   workCenter:
     targets:
       - pointer: WORK_CENTER
         components: ["collectu-core"]
+      - pointer: env.WORK_CENTER
+        components: ["collectu-core-chart"]
   workUnit:
     targets:
       - pointer: WORK_UNIT
         components: ["collectu-core"]
+      - pointer: env.WORK_UNIT
+        components: ["collectu-core-chart"]
   equipmentModule:
     targets:
       - pointer: EQUIPMENT_MODULE
         components: ["collectu-core"]
+      - pointer: env.EQUIPMENT_MODULE
+        components: ["collectu-core-chart"]
   api:
     value: 1
     targets:
       - pointer: API
         components: ["collectu-core"]
+      - pointer: env.API
+        components: ["collectu-core-chart"]
   apiHost:
     value: "0.0.0.0"
     targets:
       - pointer: API_HOST
         components: ["collectu-core"]
+      - pointer: env.API_HOST
+        components: ["collectu-core-chart"]
   apiPort:
     value: 8181
     targets:
       - pointer: API_PORT
         components: ["collectu-core"]
+      - pointer: env.API_PORT
+        components: ["collectu-core-chart"]
   apiAuthentication:
     value: 1
     targets:
       - pointer: API_AUTHENTICATION
         components: ["collectu-core"]
+      - pointer: env.API_AUTHENTICATION
+        components: ["collectu-core-chart"]
   frontend:
     value: 1
     targets:
       - pointer: FRONTEND
         components: ["collectu-core"]
+      - pointer: env.FRONTEND
+        components: ["collectu-core-chart"]
   mcp:
     value: 0
     targets:
       - pointer: MCP
         components: ["collectu-core"]
+      - pointer: env.MCP
+        components: ["collectu-core-chart"]
   localAdminUsername:
     value: "admin"
     targets:
       - pointer: LOCAL_ADMIN_USERNAME
         components: ["collectu-core"]
+      - pointer: env.LOCAL_ADMIN_USERNAME
+        components: ["collectu-core-chart"]
   localAdminPassword:
     targets:
       - pointer: LOCAL_ADMIN_PASSWORD
         components: ["collectu-core"]
+      - pointer: secretEnv.LOCAL_ADMIN_PASSWORD
+        components: ["collectu-core-chart"]
   localViewerUsername:
     value: "viewer"
     targets:
       - pointer: LOCAL_VIEWER_USERNAME
         components: ["collectu-core"]
+      - pointer: env.LOCAL_VIEWER_USERNAME
+        components: ["collectu-core-chart"]
   localViewerPassword:
     targets:
       - pointer: LOCAL_VIEWER_PASSWORD
         components: ["collectu-core"]
+      - pointer: secretEnv.LOCAL_VIEWER_PASSWORD
+        components: ["collectu-core-chart"]
   hubApiAccessToken:
     targets:
       - pointer: HUB_API_ACCESS_TOKEN
         components: ["collectu-core"]
+      - pointer: secretEnv.HUB_API_ACCESS_TOKEN
+        components: ["collectu-core-chart"]
   gitAccessToken:
     targets:
       - pointer: GIT_ACCESS_TOKEN
         components: ["collectu-core"]
+      - pointer: secretEnv.GIT_ACCESS_TOKEN
+        components: ["collectu-core-chart"]
   reportToHub:
     value: 1
     targets:
       - pointer: REPORT_TO_HUB
         components: ["collectu-core"]
+      - pointer: env.REPORT_TO_HUB
+        components: ["collectu-core-chart"]
   motherships:
     value: "[]"
     targets:
       - pointer: MOTHERSHIPS
         components: ["collectu-core"]
+      - pointer: env.MOTHERSHIPS
+        components: ["collectu-core-chart"]
+  serviceType:
+    value: "ClusterIP"
+    targets:
+      - pointer: service.type
+        components: ["collectu-core-chart"]
+  nodePort:
+    targets:
+      - pointer: service.nodePort
+        components: ["collectu-core-chart"]
+  storageSize:
+    value: "10Gi"
+    targets:
+      - pointer: persistence.size
+        components: ["collectu-core-chart"]
+  storageClass:
+    targets:
+      - pointer: persistence.storageClass
+        components: ["collectu-core-chart"]
   customModuleFolder:
     targets:
       - pointer: CUSTOM_MODULE_FOLDER
         components: ["collectu-core"]
+      - pointer: env.CUSTOM_MODULE_FOLDER
+        components: ["collectu-core-chart"]
   runAsRoot:
     value: 0
     targets:
       - pointer: RUN_AS_ROOT
         components: ["collectu-core"]
+      - pointer: env.RUN_AS_ROOT
+        components: ["collectu-core-chart"]
 
 configuration:
   sections:
@@ -307,6 +406,24 @@ configuration:
           name: Motherships
           description: "The addresses of the motherships to report to, as a JSON list, e.g. [\"http://10.0.0.5:8181\"]."
           schema: jsonList
+    - name: Kubernetes
+      settings:
+        - parameter: serviceType
+          name: Service Type
+          description: "How the API and the user interface are reached in Kubernetes: ClusterIP within the cluster only, NodePort on a port of every node, LoadBalancer by an external address."
+          schema: serviceType
+        - parameter: nodePort
+          name: Node Port
+          description: "The node port for the service type NodePort (30000-32767). Assigned by Kubernetes if empty."
+          schema: nodePort
+        - parameter: storageSize
+          name: Storage Size
+          description: "The size of the volume for configuration, logs, data and modules, e.g. 10Gi."
+          schema: storageSize
+        - parameter: storageClass
+          name: Storage Class
+          description: "The storage class of the volume. The cluster's default if empty."
+          schema: optionalText
     - name: Advanced
       settings:
         - parameter: customModuleFolder
@@ -357,6 +474,19 @@ configuration:
       maxLength: 100
       allowEmpty: true
       regexMatch: ^[A-Za-z_][A-Za-z0-9_]*$
+    - name: serviceType
+      dataType: string
+      allowEmpty: false
+      options: ["ClusterIP", "NodePort", "LoadBalancer"]
+    - name: nodePort
+      dataType: integer
+      minValue: 30000
+      maxValue: 32767
+      allowEmpty: true
+    - name: storageSize
+      dataType: string
+      allowEmpty: false
+      regexMatch: ^[0-9]+(Mi|Gi|Ti)$
     - name: jsonList
       dataType: string
       allowEmpty: false

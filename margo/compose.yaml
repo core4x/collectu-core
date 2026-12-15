@@ -13,6 +13,16 @@ services:
     restart: unless-stopped
     ports:
       - "${API_PORT:-8181}:${API_PORT:-8181}"  # API and user interface.
+    # A Margo fleet manager waits for `healthy` before it reports the deployment as done. With the API
+    # on, healthy means it answers; with it off, only that Collectu (PID 1) still runs. `$$` hands the
+    # variables to the shell in the container, so the check follows its own settings. The start period
+    # covers the first start, which clones the interface and installs the modules' requirements.
+    healthcheck:
+      test: ["CMD-SHELL", "if [ \"$${API:-1}\" = 0 ]; then ps -o comm= 1 | grep -q python; else curl -sf \"http://localhost:$${API_PORT:-8181}/healthz\"; fi"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5m
     environment:
       APP_DESCRIPTION: ${APP_DESCRIPTION:-}
       CONFIG: ${CONFIG:-configuration.yml}

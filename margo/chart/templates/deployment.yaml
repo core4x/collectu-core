@@ -1,0 +1,125 @@
+{{- $port := include "collectu-core.port" . | int -}}
+{{- $folders := dict
+  "configuration" "/collectu-core/configuration"
+  "logs" "/collectu-core/logs"
+  "data" "/collectu-core/data"
+  "modules/inputs" "/collectu-core/src/modules/inputs"
+  "modules/outputs" "/collectu-core/src/modules/outputs"
+  "modules/processors" "/collectu-core/src/modules/processors"
+  "modules/custom" (printf "/collectu-core/src/modules/%s" (include "collectu-core.customModuleFolder" .)) -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "collectu-core.fullname" . }}
+  labels:
+    {{- include "collectu-core.labels" . | nindent 4 }}
+spec:
+  # One Collectu per release: it keeps the id it is known by at the hub on its volume, and two
+  # replicas would be two apps under one id.
+  replicas: 1
+  # The old pod goes before the new one starts, so the volume is never mounted twice.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "collectu-core.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "collectu-core.selectorLabels" . | nindent 8 }}
+      annotations:
+        # A changed password or token restarts the pod, which reads them only at start.
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: collectu-core
+          image: {{ include "collectu-core.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $port }}
+              protocol: TCP
+          env:
+            {{- range $name, $value := .Values.env }}
+            {{- if not (kindIs "invalid" $value) }}
+            {{- if ne (toString $value) "" }}
+            - name: {{ $name }}
+              value: {{ toString $value | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            # The fleet manager decides which version runs, by the image it deploys. `update`
+            # would pull another release into the running container, behind its back.
+            - name: ALLOWED_COMMANDS
+              value: "restart,start,stop,load,save"
+            # Required by GitPython to access the local repository.
+            - name: GIT_DISCOVERY_ACROSS_FILESYSTEM
+              value: "1"
+          envFrom:
+            - secretRef:
+                name: {{ include "collectu-core.fullname" . }}
+          volumeMounts:
+            {{- range $subPath, $mountPath := $folders }}
+            - name: data
+              mountPath: {{ $mountPath }}
+              subPath: {{ $subPath }}
+            {{- end }}
+          {{- if eq (include "collectu-core.api" .) "true" }}
+          # The first start clones the interface and installs the modules' requirements: up to
+          # five minutes before the API answers.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          {{- else }}
+          # Without the API, alive means only that Collectu (PID 1) still runs.
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "ps -o comm= 1 | grep -q python"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default (include "collectu-core.fullname" .) }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -82,6 +82,14 @@ services:
     restart: unless-stopped
     ports:
       - "8181:8181"   # API and user interface
+    # Healthy means the api answers - or, with API=0, that Collectu still runs. `$$` hands the variables
+    # to the shell in the container. The start period covers the first start (downloads and installs).
+    healthcheck:
+      test: ["CMD-SHELL", "if [ \"$${API:-1}\" = 0 ]; then ps -o comm= 1 | grep -q python; else curl -sf \"http://localhost:$${API_PORT:-8181}/healthz\"; fi"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5m
     environment:  # Overwrites the settings.ini variables.
       # - RUN_AS_ROOT=1  # Run as root instead of appuser. Useful when host device access (e.g. USB ports) is required.
       # - ENTERPRISE=  # Only needed if this app does not report to the hub.
@@ -111,6 +119,8 @@ services:
       - MOTHERSHIPS=[]  # The host addresses of the motherships to report to.
       # - HUB_API_ACCESS_TOKEN=<token>  # The api access token of the hub profile collectu.de.
       - REPORT_TO_HUB=1  # Shall this app report and receive tasks from the hub collectu.de.
+      # - GIT_ACCESS_TOKEN=<base64>  # Your git access token, base64-encoded - instead of the file below.
+      # - CUSTOM_MODULE_FOLDER=custom  # Your own module folder in src/modules - mount it below.
       - GIT_DISCOVERY_ACROSS_FILESYSTEM=1  # Required by third party package (GitPython) to access the local repository.
     volumes:
       - './configuration:/collectu-core/configuration'
@@ -121,6 +131,7 @@ services:
       - './modules/processors:/collectu-core/src/modules/processors'
       - './git_access_token.txt:/collectu-core/git_access_token.txt'  # Delete this, if not used.
       - './api_access_token.txt:/collectu-core/api_access_token.txt'  # Delete this, if specified as env var.
+      # - './modules/custom:/collectu-core/src/modules/custom'  # Your own modules, with CUSTOM_MODULE_FOLDER=custom.
 ```
 
 > **Keep the `./data` volume.** The id this app is known by at the hub (`app_id`) is generated on the first start

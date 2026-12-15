@@ -263,6 +263,7 @@ jobs:
     #
     #  - The Compose component: compose.yaml, pinned to the image build-and-push just pushed, packed
     #    into the archive Margo expects (one top-level folder holding compose.yaml).
+    #  - The Helm component: the chart in chart/, pinned to the same image.
     #  - The Application Package: margo.yaml, its resources and the license, one layer each, under
     #    the Margo media types. A Workload Fleet Manager finds it by its repository and installs
     #    the component it names.
@@ -284,7 +285,10 @@ jobs:
       DIGEST: ${{ needs.build-and-push.outputs.digest }}
       PACKAGE_REPOSITORY: ghcr.io/core4x/margo/collectu-core
       COMPOSE_REPOSITORY: ghcr.io/core4x/margo/collectu-core-compose
-      # Where cosign keeps the signatures of both. GHCR has no referrers API, so cosign would
+      # helm push names the repository after the chart: ghcr.io/core4x/margo/charts/collectu-core.
+      CHART_REGISTRY: oci://ghcr.io/core4x/margo/charts
+      CHART_REPOSITORY: ghcr.io/core4x/margo/charts/collectu-core
+      # Where cosign keeps the signatures of all three. GHCR has no referrers API, so cosign would
       # otherwise tag them into the artifact's own repository (`sha256-…`), and its tags would no
       # longer all be versions.
       COSIGN_REPOSITORY: ghcr.io/core4x/margo/signatures
@@ -301,12 +305,21 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@v4
 
+      - name: Install helm
+        uses: azure/setup-helm@v5
+
       - name: Log in to GitHub Container Registry (GHCR)
         uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # helm keeps registry logins of its own.
+      - name: Log in to GHCR for helm
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "${GH_TOKEN}" | helm registry login "${REGISTRY}" --username "${{ github.actor }}" --password-stdin
 
       - name: Set the version
         run: echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
@@ -344,13 +357,28 @@ jobs:
             --annotation-file compose-annotations.json \
             "${archive}:application/vnd.org.margo.component.compose.tar+gzip"
 
+      - name: Push the Helm component
+        env:
+          IMAGE_TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/chart
+          cp -r margo/chart build/chart/collectu-core
+          yq -i '.image.tag = strenv(IMAGE_TAG) | .image.digest = strenv(DIGEST)' build/chart/collectu-core/values.yaml
+          test "$(yq '.image.digest' build/chart/collectu-core/values.yaml)" = "${DIGEST}"
+          # Rendered once with the required admin password set, so a chart that does not render
+          # fails here rather than on the first device that installs it.
+          helm lint build/chart/collectu-core --set secretEnv.LOCAL_ADMIN_PASSWORD=lint-only
+          helm package build/chart/collectu-core --version "${VERSION}" --app-version "${TAG}" --destination build/chart
+          helm push "build/chart/collectu-core-${VERSION}.tgz" "${CHART_REGISTRY}"
+
       - name: Build the Application Package
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p build/package/resources
-          yq '.metadata.version = strenv(VERSION) | .deploymentProfiles[0].components[0].properties.revision = strenv(VERSION)' \
+          yq '.metadata.version = strenv(VERSION) | .deploymentProfiles[].components[].properties.revision = strenv(VERSION)' \
             margo/margo.yaml > build/package/margo.yaml
           test "$(yq '.metadata.version' build/package/margo.yaml)" = "${VERSION}"
           cp margo/resources/icon.png margo/resources/description.md build/package/resources/
@@ -384,7 +412,7 @@ jobs:
       - name: Sign and verify the Margo artifacts
         run: |
           set -euo pipefail
-          for repository in "${COMPOSE_REPOSITORY}" "${PACKAGE_REPOSITORY}"; do
+          for repository in "${COMPOSE_REPOSITORY}" "${CHART_REPOSITORY}" "${PACKAGE_REPOSITORY}"; do
             digest="$(oras resolve "${repository}:${VERSION}")"
             cosign sign --yes "${repository}@${digest}"
             cosign verify "${repository}@${digest}" \
