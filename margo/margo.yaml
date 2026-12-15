@@ -1,0 +1,363 @@
+# The Margo Application Description of Collectu Core (https://specification.margo.org).
+#
+# The release workflow (.github/workflows/main.yml, job margo-package) sets metadata.version and the
+# revision of the component to the release, without its leading `v` (v1.91.1 is 1.91.1), as Margo
+# requires. It packs this file, the files under resources/ and the license into the Application
+# Package and pushes it to ghcr.io/core4x/margo/collectu-core, tagged with that version.
+#
+# Every parameter is an environment variable of compose.yaml, which overrides the setting of the
+# same name in settings.ini.
+apiVersion: v1
+id: de-collectu-core
+metadata:
+  name: Collectu Core
+  description: >-
+    No-code data collection, processing and storage for the industrial edge: connects machines,
+    sensors and systems, combines and processes their data, and forwards it to target systems.
+  version: 0.0.0
+  catalog:
+    application:
+      icon: ./resources/icon.png
+      tagline: No-code data collection and processing for the industrial edge.
+      descriptionFile: ./resources/description.md
+      releaseNotes: ./resources/release-notes.md
+      licenseFile: ./resources/license.md
+      site: https://collectu.de
+      tags: ["iiot", "data-collection", "no-code", "opc-ua", "mqtt"]
+    author:
+      - name: Collectu GmbH
+        email: info@collectu.de
+    organization:
+      - name: Collectu GmbH
+        site: https://collectu.de
+
+deploymentProfiles:
+  - key: margo.org/deployment/compose
+    id: de-collectu-core-compose
+    description: Collectu Core as a single container with its configuration, data, logs and modules on volumes.
+    components:
+      - name: collectu-core
+        properties:
+          repository: oci://ghcr.io/core4x/margo/collectu-core-compose
+          revision: 0.0.0
+          wait: true
+    placementConstraints:
+      - matchExpressions:
+          - key: margo.org/resource/cpu
+            property: /cpus
+            operator: ContainsAny
+            itemSelector:
+              matchExpressions:
+                - property: /architecture
+                  operator: In
+                  values: ["amd64", "arm64", "arm"]
+
+parameters:
+  appDescription:
+    targets:
+      - pointer: APP_DESCRIPTION
+        components: ["collectu-core"]
+  config:
+    value: "configuration.yml"
+    targets:
+      - pointer: CONFIG
+        components: ["collectu-core"]
+  autoStart:
+    value: 1
+    targets:
+      - pointer: AUTO_START
+        components: ["collectu-core"]
+  autoInstall:
+    value: 1
+    targets:
+      - pointer: AUTO_INSTALL
+        components: ["collectu-core"]
+  initialDownload:
+    value: 1
+    targets:
+      - pointer: INITIAL_DOWNLOAD
+        components: ["collectu-core"]
+  autoDownload:
+    value: 1
+    targets:
+      - pointer: AUTO_DOWNLOAD
+        components: ["collectu-core"]
+  packageInstaller:
+    value: "uv"
+    targets:
+      - pointer: PACKAGE_INSTALLER
+        components: ["collectu-core"]
+  enterprise:
+    targets:
+      - pointer: ENTERPRISE
+        components: ["collectu-core"]
+  site:
+    targets:
+      - pointer: SITE
+        components: ["collectu-core"]
+  area:
+    targets:
+      - pointer: AREA
+        components: ["collectu-core"]
+  workCenter:
+    targets:
+      - pointer: WORK_CENTER
+        components: ["collectu-core"]
+  workUnit:
+    targets:
+      - pointer: WORK_UNIT
+        components: ["collectu-core"]
+  equipmentModule:
+    targets:
+      - pointer: EQUIPMENT_MODULE
+        components: ["collectu-core"]
+  api:
+    value: 1
+    targets:
+      - pointer: API
+        components: ["collectu-core"]
+  apiHost:
+    value: "0.0.0.0"
+    targets:
+      - pointer: API_HOST
+        components: ["collectu-core"]
+  apiPort:
+    value: 8181
+    targets:
+      - pointer: API_PORT
+        components: ["collectu-core"]
+  apiAuthentication:
+    value: 1
+    targets:
+      - pointer: API_AUTHENTICATION
+        components: ["collectu-core"]
+  frontend:
+    value: 1
+    targets:
+      - pointer: FRONTEND
+        components: ["collectu-core"]
+  mcp:
+    value: 0
+    targets:
+      - pointer: MCP
+        components: ["collectu-core"]
+  localAdminUsername:
+    value: "admin"
+    targets:
+      - pointer: LOCAL_ADMIN_USERNAME
+        components: ["collectu-core"]
+  localAdminPassword:
+    targets:
+      - pointer: LOCAL_ADMIN_PASSWORD
+        components: ["collectu-core"]
+  localViewerUsername:
+    value: "viewer"
+    targets:
+      - pointer: LOCAL_VIEWER_USERNAME
+        components: ["collectu-core"]
+  localViewerPassword:
+    targets:
+      - pointer: LOCAL_VIEWER_PASSWORD
+        components: ["collectu-core"]
+  hubApiAccessToken:
+    targets:
+      - pointer: HUB_API_ACCESS_TOKEN
+        components: ["collectu-core"]
+  gitAccessToken:
+    targets:
+      - pointer: GIT_ACCESS_TOKEN
+        components: ["collectu-core"]
+  reportToHub:
+    value: 1
+    targets:
+      - pointer: REPORT_TO_HUB
+        components: ["collectu-core"]
+  motherships:
+    value: "[]"
+    targets:
+      - pointer: MOTHERSHIPS
+        components: ["collectu-core"]
+  customModuleFolder:
+    targets:
+      - pointer: CUSTOM_MODULE_FOLDER
+        components: ["collectu-core"]
+  runAsRoot:
+    value: 0
+    targets:
+      - pointer: RUN_AS_ROOT
+        components: ["collectu-core"]
+
+configuration:
+  sections:
+    - name: General
+      settings:
+        - parameter: appDescription
+          name: App Description
+          description: "The description of this app - its ISA-95 control module level, e.g. the machine. The host name if empty."
+          schema: optionalText
+        - parameter: config
+          name: Configuration File
+          description: "The file path of the configuration to load."
+          schema: requiredText
+        - parameter: autoStart
+          name: Auto Start
+          description: "1 loads the configuration file on start-up."
+          schema: onOff
+        - parameter: autoInstall
+          name: Auto Install
+          description: "1 installs the third party requirements of modules automatically."
+          schema: onOff
+        - parameter: initialDownload
+          name: Initial Download
+          description: "1 downloads modules from the Collectu Hub during the first start."
+          schema: onOff
+        - parameter: autoDownload
+          name: Auto Download
+          description: "1 downloads modules that do not exist locally."
+          schema: onOff
+        - parameter: packageInstaller
+          name: Package Installer
+          description: "What installs third party requirements: uv, with pip as its fallback, or pip alone."
+          schema: packageInstaller
+    - name: Location (ISA-95)
+      settings:
+        - parameter: enterprise
+          name: Enterprise
+          description: "The enterprise. Only needed if this app does not report to the Collectu Hub. Every level left empty is omitted from the hierarchy path."
+          schema: optionalText
+        - parameter: site
+          name: Site
+          description: "The site, e.g. the plant or location."
+          schema: optionalText
+        - parameter: area
+          name: Area
+          description: "The area within the site."
+          schema: optionalText
+        - parameter: workCenter
+          name: Work Center
+          description: "The work center, e.g. a production line or cell."
+          schema: optionalText
+        - parameter: workUnit
+          name: Work Unit
+          description: "The work unit, e.g. the machine."
+          schema: optionalText
+        - parameter: equipmentModule
+          name: Equipment Module
+          description: "The equipment module, e.g. a functional unit of the machine."
+          schema: optionalText
+    - name: API and User Interface
+      settings:
+        - parameter: api
+          name: API
+          description: "1 starts the API."
+          schema: onOff
+        - parameter: apiHost
+          name: API Host
+          description: "The address the API listens on inside the container. Keep 0.0.0.0 to reach it through the port."
+          schema: requiredText
+        - parameter: apiPort
+          name: API Port
+          description: "The port of the API and the user interface."
+          schema: port
+        - parameter: apiAuthentication
+          name: Authentication
+          description: "1 requires a login for the API and the user interface."
+          schema: onOff
+        - parameter: frontend
+          name: User Interface
+          description: "1 serves the user interface from the API, on its port."
+          schema: onOff
+        - parameter: mcp
+          name: MCP Server
+          description: "1 starts the MCP server. Requires the API."
+          schema: onOff
+    - name: Local Users
+      settings:
+        - parameter: localAdminUsername
+          name: Admin Username
+          description: "The name of the local admin."
+          schema: requiredText
+        - parameter: localAdminPassword
+          name: Admin Password
+          description: "The password of the local admin."
+          schema: requiredPassword
+        - parameter: localViewerUsername
+          name: Viewer Username
+          description: "The name of the local read-only user, who may view and use input forms, nothing else."
+          schema: requiredText
+        - parameter: localViewerPassword
+          name: Viewer Password
+          description: "The password of the local read-only user. The user exists only once it is set."
+          schema: optionalPassword
+    - name: Collectu Hub and Motherships
+      settings:
+        - parameter: hubApiAccessToken
+          name: API Access Token
+          description: "The API access token of your profile on collectu.de, for downloading modules and, if enabled below, reporting."
+          schema: optionalText
+        - parameter: gitAccessToken
+          name: Git Access Token
+          description: "Your Git access token from collectu.de, base64-encoded. Required to download the API and the user interface."
+          schema: optionalSecret
+        - parameter: reportToHub
+          name: Report to the Hub
+          description: "1 sends the status, logs and installed packages of this app to the Collectu Hub on collectu.de and accepts its tasks, 0 sends nothing. Takes effect only with an API access token."
+          schema: onOff
+        - parameter: motherships
+          name: Motherships
+          description: "The addresses of the motherships to report to, as a JSON list, e.g. [\"http://10.0.0.5:8181\"]."
+          schema: jsonList
+    - name: Advanced
+      settings:
+        - parameter: customModuleFolder
+          name: Custom Module Folder
+          description: "The name of your own module folder, next to the downloaded modules. Letters, digits and underscores; empty for none."
+          schema: moduleFolder
+        - parameter: runAsRoot
+          name: Run as Root
+          description: "1 runs the app as root instead of an unprivileged user, e.g. for access to USB or serial devices of the host."
+          schema: onOff
+  schema:
+    - name: optionalText
+      dataType: string
+      maxLength: 200
+      allowEmpty: true
+    - name: requiredText
+      dataType: string
+      maxLength: 200
+      allowEmpty: false
+    - name: optionalPassword
+      dataType: string
+      maxLength: 200
+      allowEmpty: true
+    - name: requiredPassword
+      dataType: string
+      minLength: 8
+      maxLength: 200
+      allowEmpty: false
+    - name: optionalSecret
+      dataType: string
+      allowEmpty: true
+    - name: port
+      dataType: integer
+      minValue: 1
+      maxValue: 65535
+      allowEmpty: false
+    - name: onOff
+      dataType: integer
+      minValue: 0
+      maxValue: 1
+      allowEmpty: false
+    - name: packageInstaller
+      dataType: string
+      allowEmpty: false
+      options: ["uv", "pip"]
+    - name: moduleFolder
+      dataType: string
+      maxLength: 100
+      allowEmpty: true
+      regexMatch: ^[A-Za-z_][A-Za-z0-9_]*$
+    - name: jsonList
+      dataType: string
+      allowEmpty: false
+      regexMatch: ^\[.*\]$

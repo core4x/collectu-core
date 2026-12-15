@@ -208,6 +208,16 @@ and enforce the check with an admission policy (Sigstore policy-controller, Kyve
 
 Images published before this section was added are not signed.
 
+The [Margo](https://specification.margo.org) Application Package and its Compose component (see
+[`margo/`](margo/README.md)) are signed the same way. Their signatures are kept in a repository of their own, so the
+tags of the package's repository are all versions, as Margo requires; tell cosign where to look:
+
+```bash
+COSIGN_REPOSITORY=ghcr.io/core4x/margo/signatures cosign verify ghcr.io/core4x/margo/collectu-core:2.3.1 \
+  --certificate-identity "https://github.com/core4x/collectu-core/.github/workflows/main.yml@refs/heads/main" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+```
+
 ## Integrity of Downloaded Modules
 
 Modules downloaded from the Collectu Hub are executable code. Each module version is stored on

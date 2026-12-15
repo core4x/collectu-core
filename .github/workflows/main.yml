@@ -258,6 +258,140 @@ jobs:
               --certificate-oidc-issuer "https://token.actions.githubusercontent.com" > /dev/null
           done
 
+  margo-package:
+    # The release as a Margo Application Package (https://specification.margo.org), from margo/:
+    #
+    #  - The Compose component: compose.yaml, pinned to the image build-and-push just pushed, packed
+    #    into the archive Margo expects (one top-level folder holding compose.yaml).
+    #  - The Application Package: margo.yaml, its resources and the license, one layer each, under
+    #    the Margo media types. A Workload Fleet Manager finds it by its repository and installs
+    #    the component it names.
+    #
+    # Margo wants versions without the `v` of our tags: the tags of the package's repository MUST
+    # each equal the version in its margo.yaml, and a component's revision is SemVer without it.
+    # Each artifact therefore has a repository of its own, and its only tags are versions.
+    needs: [create-release, build-and-push]
+    if: needs.create-release.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      # Reads the release notes.
+      contents: read
+      packages: write
+      # The GitHub OIDC token that cosign exchanges for its short-lived signing certificate.
+      id-token: write
+    env:
+      TAG: ${{ needs.create-release.outputs.tag }}
+      DIGEST: ${{ needs.build-and-push.outputs.digest }}
+      PACKAGE_REPOSITORY: ghcr.io/core4x/margo/collectu-core
+      COMPOSE_REPOSITORY: ghcr.io/core4x/margo/collectu-core-compose
+      # Where cosign keeps the signatures of both. GHCR has no referrers API, so cosign would
+      # otherwise tag them into the artifact's own repository (`sha256-…`), and its tags would no
+      # longer all be versions.
+      COSIGN_REPOSITORY: ghcr.io/core4x/margo/signatures
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install oras
+        uses: oras-project/setup-oras@v2
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set the version
+        run: echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Build the Compose archive
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.tag }}@${{ needs.build-and-push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/compose/collectu-core
+          yq '.services["collectu-core"].image = strenv(IMAGE)' margo/compose.yaml > build/compose/collectu-core/compose.yaml
+          test "$(yq '.services["collectu-core"].image' build/compose/collectu-core/compose.yaml)" = "${IMAGE}"
+          # Owner, times and modes normalised, so the archive is the same for the same input and
+          # carries nothing of the runner. Margo forbids setuid, setgid and sticky bits anyway.
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' --mode='u=rwX,go=rX' \
+            -C build/compose -cf - collectu-core | gzip -n > "build/collectu-core-${VERSION}-compose.tar.gz"
+
+      - name: Push the Compose component
+        working-directory: build
+        run: |
+          set -euo pipefail
+          archive="collectu-core-${VERSION}-compose.tar.gz"
+          # The Margo annotations go on the layer, as the specification requires, and on the
+          # manifest, where registry interfaces show them.
+          jq -n --arg archive "${archive}" --arg version "${VERSION}" '
+            {"org.margo.component.type": "compose",
+             "org.margo.component.version": $version,
+             "org.opencontainers.image.version": $version,
+             "org.opencontainers.image.authors": "Collectu GmbH (info@collectu.de)",
+             "org.opencontainers.image.description": "Collectu Core as a Compose component",
+             "org.opencontainers.image.source": "https://github.com/core4x/collectu-core"} as $a
+            | {"$manifest": ($a + {"org.opencontainers.image.title": "collectu-core"}), ($archive): $a}' > compose-annotations.json
+          oras push "${COMPOSE_REPOSITORY}:${VERSION}" \
+            --artifact-type application/vnd.org.margo.component.compose+json \
+            --annotation-file compose-annotations.json \
+            "${archive}:application/vnd.org.margo.component.compose.tar+gzip"
+
+      - name: Build the Application Package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/package/resources
+          yq '.metadata.version = strenv(VERSION) | .deploymentProfiles[0].components[0].properties.revision = strenv(VERSION)' \
+            margo/margo.yaml > build/package/margo.yaml
+          test "$(yq '.metadata.version' build/package/margo.yaml)" = "${VERSION}"
+          cp margo/resources/icon.png margo/resources/description.md build/package/resources/
+          cp LICENSE.md build/package/resources/license.md
+          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json body --jq .body > build/package/resources/release-notes.md
+
+      - name: Push the Application Package
+        working-directory: build/package
+        run: |
+          set -euo pipefail
+          # Each layer is titled with its path relative to margo.yaml, as margo.yaml names it.
+          jq -n --arg version "${VERSION}" '
+            {"$manifest": {"org.opencontainers.image.title": "Collectu Core",
+                           "org.opencontainers.image.version": $version,
+                           "org.opencontainers.image.vendor": "Collectu GmbH",
+                           "org.opencontainers.image.source": "https://github.com/core4x/collectu-core"},
+             "resources/icon.png": {"org.margo.app.resource": "icon"},
+             "resources/description.md": {"org.margo.app.resource": "descriptionFile"},
+             "resources/license.md": {"org.margo.app.resource": "licenseFile"},
+             "resources/release-notes.md": {"org.margo.app.resource": "releaseNotes"}}' > ../package-annotations.json
+          oras push "${PACKAGE_REPOSITORY}:${VERSION}" \
+            --artifact-type application/vnd.margo.app.v1+json \
+            --annotation-file ../package-annotations.json \
+            margo.yaml:application/vnd.margo.app.description.v1+yaml \
+            resources/description.md:application/vnd.margo.app.descriptionFile.v1+markdown \
+            resources/license.md:application/vnd.margo.app.licenseFile.v1+markdown \
+            resources/icon.png:application/vnd.margo.app.icon.v1+png \
+            resources/release-notes.md:application/vnd.margo.app.releaseNotes.v1+markdown
+
+      # Keyless, by digest, and verified at once, as the images in build-and-push.
+      - name: Sign and verify the Margo artifacts
+        run: |
+          set -euo pipefail
+          for repository in "${COMPOSE_REPOSITORY}" "${PACKAGE_REPOSITORY}"; do
+            digest="$(oras resolve "${repository}:${VERSION}")"
+            cosign sign --yes "${repository}@${digest}"
+            cosign verify "${repository}@${digest}" \
+              --certificate-identity "https://github.com/core4x/collectu-core/.github/workflows/main.yml@refs/heads/main" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" > /dev/null
+          done
+
   release-sbom:
     # Two CycloneDX SBOMs, attached to the GitHub release rather than committed. A commit would
     # put main ahead of development again, and it would land after the tag, so the tagged tree
