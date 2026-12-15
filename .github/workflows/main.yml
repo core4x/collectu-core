@@ -157,6 +157,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      # The GitHub OIDC token that cosign exchanges for its short-lived signing certificate.
+      id-token: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
 
@@ -220,6 +222,41 @@ jobs:
           # ones our own tooling consumes.
           sbom: true
           provenance: mode=max
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4
+
+      # Keyless: cosign gets a certificate from Sigstore's Fulcio for the identity of this
+      # workflow on main, valid for minutes, and records the signature in the public transparency
+      # log Rekor. So there is no key to keep, rotate or leak, and only a run of this workflow on
+      # main - which got past the reviewers of the environment `release` above - can sign.
+      #
+      # By digest, never by tag: a tag can be moved after signing, a digest cannot. The digest is
+      # that of the multi-platform index, which lists every platform's image and the SBOM and
+      # provenance attestations above, so the one signature covers all of them. Both registries
+      # hold the same index, under the same digest, and each gets its own signature.
+      - name: Sign the published images
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for image in "${REGISTRY}/${IMAGE_NAME}" docker.io/collectu/collectu-core; do
+            cosign sign --yes "${image}@${DIGEST}"
+          done
+
+      # The check a user makes (SECURITY.md, "Integrity of Container Images"), with the identity
+      # written out rather than taken from the run, so a renamed workflow or branch fails here
+      # instead of publishing signatures the documented command refuses.
+      - name: Verify the image signatures
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for image in "${REGISTRY}/${IMAGE_NAME}" docker.io/collectu/collectu-core; do
+            cosign verify "${image}@${DIGEST}" \
+              --certificate-identity "https://github.com/core4x/collectu-core/.github/workflows/main.yml@refs/heads/main" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" > /dev/null
+          done
 
   release-sbom:
     # Two CycloneDX SBOMs, attached to the GitHub release rather than committed. A commit would

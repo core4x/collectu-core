@@ -189,6 +189,25 @@ verifying anything, as it did before releases were signed. Set it for developmen
 How the signing keys are kept, rotated and revoked is described for maintainers in
 [`security/README.md`](security/README.md).
 
+## Integrity of Container Images
+
+Every image the release workflow publishes, on `ghcr.io/core4x/collectu-core` and `collectu/collectu-core` on Docker
+Hub, is signed with [cosign](https://github.com/sigstore/cosign). The signing is keyless: the signature is bound to
+the identity of the release workflow on `main`, certified by Sigstore and recorded in its public transparency log,
+so there is no public key to obtain. To check an image before running it (cosign 3 or later):
+
+```bash
+cosign verify ghcr.io/core4x/collectu-core:v2.3.1 \
+  --certificate-identity "https://github.com/core4x/collectu-core/.github/workflows/main.yml@refs/heads/main" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+```
+
+The signature is made on the digest of the multi-platform image, so it covers every platform and the SBOM and
+provenance attestations the image carries. Deploy by that digest (`…@sha256:…`) rather than by tag where you can,
+and enforce the check with an admission policy (Sigstore policy-controller, Kyverno) or your fleet manager.
+
+Images published before this section was added are not signed.
+
 ## Integrity of Downloaded Modules
 
 Modules downloaded from the Collectu Hub are executable code. Each module version is stored on
