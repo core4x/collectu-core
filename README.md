@@ -121,6 +121,7 @@ services:
       - REPORT_TO_HUB=1  # Shall this app report and receive tasks from the hub collectu.de.
       # - GIT_ACCESS_TOKEN=<base64>  # Your git access token, base64-encoded - instead of the file below.
       # - CUSTOM_MODULE_FOLDER=custom  # Your own module folder in src/modules - mount it below.
+      # - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318  # Export metrics and logs with OpenTelemetry (see Settings).
       - GIT_DISCOVERY_ACROSS_FILESYSTEM=1  # Required by third party package (GitPython) to access the local repository.
     volumes:
       - './configuration:/collectu-core/configuration'

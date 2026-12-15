@@ -272,6 +272,20 @@ parameters:
     targets:
       - pointer: persistence.storageClass
         components: ["collectu-core-chart"]
+  openTelemetry:
+    value: "auto"
+    targets:
+      - pointer: OPENTELEMETRY
+        components: ["collectu-core"]
+      - pointer: env.OPENTELEMETRY
+        components: ["collectu-core-chart"]
+  openTelemetryLogLevel:
+    value: "INFO"
+    targets:
+      - pointer: OPENTELEMETRY_LOG_LEVEL
+        components: ["collectu-core"]
+      - pointer: env.OPENTELEMETRY_LOG_LEVEL
+        components: ["collectu-core-chart"]
   customModuleFolder:
     targets:
       - pointer: CUSTOM_MODULE_FOLDER
@@ -424,6 +438,16 @@ configuration:
           name: Storage Class
           description: "The storage class of the volume. The cluster's default if empty."
           schema: optionalText
+    - name: Monitoring
+      settings:
+        - parameter: openTelemetry
+          name: OpenTelemetry
+          description: "Export the metrics and logs of this app with OpenTelemetry (OTLP/HTTP) to the collector of the device: auto exports once the device names one, 1 as well, 0 never."
+          schema: openTelemetry
+        - parameter: openTelemetryLogLevel
+          name: Exported Log Level
+          description: "The level from which on log records are exported with OpenTelemetry."
+          schema: logLevel
     - name: Advanced
       settings:
         - parameter: customModuleFolder
@@ -465,6 +489,14 @@ configuration:
       minValue: 0
       maxValue: 1
       allowEmpty: false
+    - name: openTelemetry
+      dataType: string
+      allowEmpty: false
+      options: ["auto", "1", "0"]
+    - name: logLevel
+      dataType: string
+      allowEmpty: false
+      options: ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
     - name: packageInstaller
       dataType: string
       allowEmpty: false

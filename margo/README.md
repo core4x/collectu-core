@@ -35,5 +35,10 @@ The workflow fills in what depends on the release: the versions in `margo.yaml` 
 `compose.yaml` and the chart's values, the release notes from the GitHub release, and the license from
 [`LICENSE.md`](../LICENSE.md). The versions in these files stay `0.0.0`.
 
+Collectu exports its metrics and logs with OpenTelemetry to the collector of the device, which the device names with
+`HTTP_OTEL_EXPORTER_OTLP_ENDPOINT` (see `src/utils/telemetry.py`). The parameter `openTelemetry` turns it off. The
+Compose file passes the device's variables on, should the device set them for `docker compose` rather than for the
+container.
+
 The command `update` is not allowed in a Margo installation: the fleet manager decides which version runs, by the
 image it deploys, and an update inside the container would replace the code behind its back.

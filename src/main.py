@@ -26,6 +26,10 @@ def exit_handler():
     when a Python fatal internal error is detected, or when os._exit() is called.
     """
     logger.info("Thank you for using {0}!".format(config.APP_NAME))
+    # Export what is still held: atexit does not run before the app restarts itself (os.execv), but this does.
+    telemetry = sys.modules.get("utils.telemetry")
+    if telemetry is not None:
+        telemetry.stop()
 
 
 # This is the entrypoint of the application.
@@ -70,6 +74,13 @@ if __name__ == "__main__":
         import utils.plugin_interface
         import utils.hub_connection
         import utils.updater
+        import utils.telemetry
+
+        # Export the metrics and logs of the app with OpenTelemetry, if an endpoint is named. Independent of the api.
+        # As soon as the settings are loaded, so the loading of the modules and the configuration is exported too.
+        # The version first: the export names it, and the update check would determine it only later.
+        utils.updater.determine_version()
+        utils.telemetry.start()
 
         # Load all available modules.
         utils.plugin_interface.load_modules()
@@ -88,6 +99,8 @@ if __name__ == "__main__":
         library = configuration_library.ConfigurationLibrary()
         library.start()
         pipeline = Pipeline(library)
+        utils.telemetry.watch(pipeline)
+
         if bool(int(os.environ.get('API', '1'))):
             # Once we set up the logger and initialized everything, we can import the other things.
             # This guarantees, that we already have set all environment variables.

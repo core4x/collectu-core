@@ -52,13 +52,18 @@ JSON-serializable dict:
 All durations are reported in milliseconds; internal storage is in
 seconds. Mean and maximum are `None` while nothing was recorded in the last
 minute, so downstream consumers don't need to special-case an idle pipeline.
+
+Observer
+---------
+`observer`, if set, is told of every duration as it is measured - `utils.telemetry` sets it to record them into
+histograms for OpenTelemetry. It is called outside the locks of this module, and costs nothing while it is `None`.
 """
 import contextvars
 import dataclasses
 import statistics
 import threading
 import time
-from typing import Dict, Optional, Sized
+from typing import Dict, Optional, Protocol, Sized
 
 
 WINDOW_SECONDS: int = 60
@@ -97,6 +102,25 @@ class Flow:
     """When the data object left that module, as time.monotonic."""
     visited: frozenset[str] = frozenset()
     """The ids of the modules the data object passed, so a module can tell that its links lead back into them."""
+
+
+class Observer(Protocol):
+    """
+    Is told of every duration as it is measured (see `observer`).
+    """
+
+    def processed(self, module: "ModuleMetrics", seconds: float) -> None:
+        """A module processed a data object in *seconds*."""
+
+    def waited(self, module: "ModuleMetrics", seconds: float) -> None:
+        """A data object waited *seconds* in the inbox of a module."""
+
+    def end_to_end(self, source_id: str, output_id: str, seconds: float) -> None:
+        """A data object took *seconds* from the module that started its flow to the one that ended it."""
+
+
+observer: Optional[Observer] = None
+"""Told of every duration as it is measured, if set. Must not raise, and must not block."""
 
 
 current_flow: contextvars.ContextVar[Optional[Flow]] = contextvars.ContextVar("current_flow", default=None)
@@ -331,6 +355,8 @@ class ModuleMetrics:
             self._processed.add(second)
             if seconds >= 0:
                 self._processing_time.add(second, seconds)
+        if seconds >= 0 and observer is not None:
+            observer.processed(self, seconds)
 
     def record_wait(self, seconds: float) -> None:
         """
@@ -344,6 +370,8 @@ class ModuleMetrics:
             second = _current_second()
             with self._lock:
                 self._wait.add(second, seconds)
+            if observer is not None:
+                observer.waited(self, seconds)
 
     def record_error(self) -> None:
         """
@@ -366,6 +394,19 @@ class ModuleMetrics:
         if count > 0:
             with self._lock:
                 self._drops += count
+
+    def totals(self) -> dict:
+        """
+        The lifetime counters and the live queue depth, without the rates and durations `snapshot` computes.
+
+        :returns: A dict with `received`, `processed`, `errors`, `dropped` and `queue_depth` (None for a module
+            without an inbox).
+        """
+        with self._lock:
+            totals = {"received": self._received.total, "processed": self._processed.total,
+                      "errors": self._errors, "dropped": self._drops}
+        totals["queue_depth"] = len(self._inbox) if self._inbox is not None else None
+        return totals
 
     def processed_per_second(self, window: int) -> float:
         """
@@ -502,6 +543,15 @@ class MetricsRegistry:
         with self._module_lock:
             return self._modules.get(module_id)
 
+    def modules(self) -> list[ModuleMetrics]:
+        """
+        Every registered `ModuleMetrics`. Thread-safe.
+
+        :returns: A list of them, a copy.
+        """
+        with self._module_lock:
+            return list(self._modules.values())
+
     def reset(self) -> None:
         """
         Discards all per-module and per-flow metrics collected so far.
@@ -534,6 +584,8 @@ class MetricsRegistry:
             if latencies is None:
                 latencies = self._flows[key] = _Durations()
             latencies.add(second, seconds)
+        if observer is not None:
+            observer.end_to_end(source_id, output_id, seconds)
 
     def overall_performance(self) -> dict:
         """

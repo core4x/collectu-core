@@ -51,12 +51,19 @@ services:
       GIT_ACCESS_TOKEN: ${GIT_ACCESS_TOKEN:-}
       REPORT_TO_HUB: ${REPORT_TO_HUB:-1}
       MOTHERSHIPS: ${MOTHERSHIPS:-[]}
+      OPENTELEMETRY: ${OPENTELEMETRY:-auto}
+      OPENTELEMETRY_LOG_LEVEL: ${OPENTELEMETRY_LOG_LEVEL:-INFO}
       CUSTOM_MODULE_FOLDER: ${CUSTOM_MODULE_FOLDER:-}
       RUN_AS_ROOT: ${RUN_AS_ROOT:-0}
       # The fleet manager decides which version runs, by the image it deploys. `update` would pull
       # another release into the running container, behind its back, so it is left out here.
       ALLOWED_COMMANDS: restart,start,stop,load,save
       GIT_DISCOVERY_ACROSS_FILESYSTEM: "1"  # Required by GitPython to access the local repository.
+      # The OpenTelemetry collector of the device, which the device names. Passed on, should the
+      # device set them for `docker compose` rather than for the container itself.
+      HTTP_OTEL_EXPORTER_OTLP_ENDPOINT: ${HTTP_OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_CERTIFICATE: ${OTEL_EXPORTER_OTLP_CERTIFICATE:-}
+      OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:-}
     volumes:
       - configuration:/collectu-core/configuration
       - logs:/collectu-core/logs

@@ -56,6 +56,10 @@ S = {
   ("storageSize", "helm:persistence.size", "10Gi", "storageSize", "Storage Size", "The size of the volume for configuration, logs, data and modules, e.g. 10Gi."),
   ("storageClass", "helm:persistence.storageClass", None, "optionalText", "Storage Class", "The storage class of the volume. The cluster's default if empty."),
  ],
+ "Monitoring": [
+  ("openTelemetry", "OPENTELEMETRY", "auto", "openTelemetry", "OpenTelemetry", "Export the metrics and logs of this app with OpenTelemetry (OTLP/HTTP) to the collector of the device: auto exports once the device names one, 1 as well, 0 never."),
+  ("openTelemetryLogLevel", "OPENTELEMETRY_LOG_LEVEL", "INFO", "logLevel", "Exported Log Level", "The level from which on log records are exported with OpenTelemetry."),
+ ],
  "Advanced": [
   ("customModuleFolder", "CUSTOM_MODULE_FOLDER", None, "moduleFolder", "Custom Module Folder", "The name of your own module folder, next to the downloaded modules. Letters, digits and underscores; empty for none."),
   ("runAsRoot", "RUN_AS_ROOT", 0, "onOff", "Run as Root", "1 runs the app as root instead of an unprivileged user, e.g. for access to USB or serial devices of the host."),
@@ -92,6 +96,14 @@ SCHEMA = """  schema:
       minValue: 0
       maxValue: 1
       allowEmpty: false
+    - name: openTelemetry
+      dataType: string
+      allowEmpty: false
+      options: ["auto", "1", "0"]
+    - name: logLevel
+      dataType: string
+      allowEmpty: false
+      options: ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
     - name: packageInstaller
       dataType: string
       allowEmpty: false

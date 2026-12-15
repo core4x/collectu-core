@@ -36,6 +36,8 @@ env:
   LOCAL_VIEWER_USERNAME: "viewer"  # The name of the local read-only user, who may view and use input forms, nothing else.
   REPORT_TO_HUB: "1"  # 1 sends the status, logs and installed packages of this app to the Collectu Hub on collectu.de and accepts its tasks, 0 sends nothing. Takes effect only with an API access token.
   MOTHERSHIPS: "[]"  # The addresses of the motherships to report to, as a JSON list, e.g. ["http://10.0.0.5:8181"].
+  OPENTELEMETRY: "auto"  # Export the metrics and logs of this app with OpenTelemetry (OTLP/HTTP) to the collector of the device: auto exports once the device names one, 1 as well, 0 never.
+  OPENTELEMETRY_LOG_LEVEL: "INFO"  # The level from which on log records are exported with OpenTelemetry.
   CUSTOM_MODULE_FOLDER: ""  # The name of your own module folder, next to the downloaded modules. Letters, digits and underscores; empty for none.
   RUN_AS_ROOT: "0"  # 1 runs the app as root instead of an unprivileged user, e.g. for access to USB or serial devices of the host.
 

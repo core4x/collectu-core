@@ -17,6 +17,11 @@ To download modules and, if you allow it, to manage this app from [collectu.de](
 access token of your profile there. The API and the user interface are downloaded on the first start with your Git
 access token from collectu.de, base64-encoded.
 
+## Monitoring
+
+Collectu exports the metrics of its modules - throughput, processing time, queue wait, errors - and its logs with
+OpenTelemetry to the collector of the device, and only there. Switch it off with the setting OpenTelemetry.
+
 ## Security
 
 Run Collectu inside a trusted, access-controlled network and keep authentication enabled. Container images are signed;
