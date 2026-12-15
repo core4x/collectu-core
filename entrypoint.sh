@@ -15,6 +15,17 @@ REQUIRED_DIRS=(
     "/collectu-core/.git/modules"
 )
 
+# The custom module folder, if one is set: a volume mounted there is owned by root until here. It is
+# imported as the package `modules.<name>`, so only an identifier is a valid name - which also keeps
+# a value like `../..` from turning the chown below on anything outside the modules.
+if [ -n "${CUSTOM_MODULE_FOLDER:-}" ]; then
+    if [[ "${CUSTOM_MODULE_FOLDER}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        REQUIRED_DIRS+=("/collectu-core/src/modules/${CUSTOM_MODULE_FOLDER}")
+    else
+        echo "Warning: CUSTOM_MODULE_FOLDER '${CUSTOM_MODULE_FOLDER}' is no valid folder name (letters, digits, underscores) (skipping)."
+    fi
+fi
+
 echo "Ensuring permissions for mounted volumes..."
 for dir in "${REQUIRED_DIRS[@]}"; do
     # Create the directory if it doesn't exist (e.g., if volume wasn't mounted).
