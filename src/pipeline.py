@@ -839,6 +839,12 @@ class Pipeline:
         declaring no position, or no height, has its card placed by its start priority, and `update_dashboard_layout`
         refuses to set what it does not declare.
         """
+        HALF_STEP_PARAMETERS: tuple[str, ...] = ("dashboard_column", "width")
+        """
+        The parameters across a dashboard, which are twelfths of its width in half steps: a half column is about as
+        wide as a row is high on a screen of full HD, and the columns stay a part of the width, so a dashboard fits
+        every screen without scrolling sideways. A module of its own may still take whole columns only.
+        """
         errors: defaultdict[str, list[str]] = defaultdict(list)
         if not cards:
             return {"-": ["No cards were given."]}
@@ -872,8 +878,15 @@ class Pipeline:
                                              "the module to place or resize its card.".format(key))
                 elif value is None and key in ("dashboard_column", "dashboard_row"):
                     entry.pop(key, None)
-                elif type(value) is not int:
+                elif key in HALF_STEP_PARAMETERS:
                     # Not isinstance: a bool is an int as well.
+                    if type(value) not in (int, float) or not float(value * 2).is_integer():
+                        errors[module_id].append("'{0}' has to be a number in half steps, e.g. 6 or 6.5, but was "
+                                                 "'{1}'.".format(key, value))
+                    else:
+                        # A whole number is written as one, as the configuration of a module has it.
+                        entry[key] = int(value) if float(value).is_integer() else float(value)
+                elif type(value) is not int:
                     errors[module_id].append("'{0}' has to be a whole number, but was '{1}'.".format(key, value))
                 else:
                     entry[key] = value
@@ -898,7 +911,7 @@ class Pipeline:
             if (column is None) != (row is None):
                 errors[module_id].append("A card is placed by both dashboard_column and dashboard_row, or by neither.")
             width = getattr(module, "width", None)
-            if column is not None and isinstance(width, int) and column + width > 12:
+            if column is not None and type(width) in (int, float) and column + width > 12:
                 errors[module_id].append("The card does not fit on the dashboard: it starts in column {0} and is {1} "
                                          "wide, but there are {2} columns.".format(column, width, 12))
         if errors:

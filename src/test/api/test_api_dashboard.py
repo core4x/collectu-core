@@ -307,11 +307,19 @@ class TestUpdateLayout(AppTestCase):
                                                              "card."}])
         self.assertIsNone(self.instance("gauge").configuration.dashboard_column)
 
-    def test_only_whole_numbers_and_known_parameters_are_taken(self):
-        for card in ({"id": "gauge", "width": "4"}, {"id": "gauge", "width": 4.5}, {"id": "gauge", "colour": "red"}):
+    def test_only_numbers_and_known_parameters_are_taken(self):
+        for card in ({"id": "gauge", "width": "4"}, {"id": "gauge", "width": True}, {"id": "gauge", "colour": "red"}):
             with self.subTest(card=card):
                 response = self.client.put("/api/v1/dashboard/layout", json={"cards": [card]})
                 self.assertEqual(response.status_code, 422)
+
+    def test_a_card_spans_half_columns(self):
+        response = self.client.put("/api/v1/dashboard/layout", json={"cards": [{"id": "gauge", "width": 4.5}]})
+
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(self.instance("gauge").configuration.width, 4.5)
+        self.assertEqual(self.client.put("/api/v1/dashboard/layout", json={"cards": [
+            {"id": "gauge", "width": 4.25}]}).status_code, 400)
 
     def test_some_card_has_to_be_given(self):
         self.assertEqual(self.client.put("/api/v1/dashboard/layout", json={"cards": []}).status_code, 422)

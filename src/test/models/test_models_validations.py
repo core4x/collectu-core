@@ -406,6 +406,27 @@ class TestRegex(unittest.TestCase):
         self.assertEqual(_messages(models.validations.Regex(regex=re.compile("abc", re.IGNORECASE)), "ABC"), [])
 
 
+
+class TestColor(unittest.TestCase):
+    """
+    models.validations.Color, hex or a CSS colour name.
+    """
+
+    def test_hex_and_css_names_in_any_case_are_colours(self):
+        validation = models.validations.Color()
+        for value in ("#fff", "#16a34a", "#16A34A80", "green", "ForestGreen", "TRANSPARENT"):
+            self.assertEqual(_messages(validation, value), [], value)
+
+    def test_nothing_else_is_one(self):
+        validation = models.validations.Color()
+        for value in ("#12345", "url(evil)", "rgb(0, 0, 0)", "primary", "Red; position: fixed", "", 3):
+            self.assertEqual(len(_messages(validation, value)), 1, value)
+
+    def test_a_name_is_spelled_as_css_spells_it(self):
+        validation = models.validations.Color()
+        self.assertEqual(validation.normalize("forestgreen"), "ForestGreen")
+        self.assertEqual(validation.normalize("#ABC"), "#ABC")
+
 @dataclass
 class _Field:
     """

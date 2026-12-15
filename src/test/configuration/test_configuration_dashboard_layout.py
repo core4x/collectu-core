@@ -31,7 +31,7 @@ class Gauge(AbstractProcessorModule):
         dashboard: str = field(
             metadata=dict(description="The dashboard.", required=False),
             default="Default")
-        width: int = field(
+        width: float = field(
             metadata=dict(description="The width.", required=False,
                           validate=Range(min=1, max=12, exclusive=False)),
             default=6)
@@ -39,9 +39,9 @@ class Gauge(AbstractProcessorModule):
             metadata=dict(description="The height.", required=False,
                           validate=Range(min=1, max=12, exclusive=False)),
             default=4)
-        dashboard_column: int = field(
+        dashboard_column: float = field(
             metadata=dict(description="The column of the card.", required=False,
-                          validate=Range(min=0, max=11, exclusive=False)),
+                          validate=Range(min=0, max=11.5, exclusive=False)),
             default=None)
         dashboard_row: int = field(
             metadata=dict(description="The row of the card.", required=False,
@@ -248,6 +248,32 @@ class TestUpdateDashboardLayout(AppTestCase):
 
         self.assertEqual(errors, {"gone": ["There is no running module with the id 'gone'."]})
 
+    def test_the_columns_are_half_steps(self):
+        errors = self.pipeline.update_dashboard_layout(
+            [{"id": "gauge", "dashboard_column": 6.5, "dashboard_row": 0, "width": 5.5}])
+
+        self.assertEqual(errors, {})
+        self.assertEqual((self.instance("gauge").configuration.dashboard_column,
+                          self.instance("gauge").configuration.width), (6.5, 5.5))
+        self.assertEqual(self.saved()["gauge"]["width"], 5.5)
+
+    def test_a_whole_column_is_written_as_a_whole_number(self):
+        self.pipeline.update_dashboard_layout([{"id": "gauge", "width": 6.0}])
+
+        self.assertIs(type(self.saved()["gauge"]["width"]), int)
+
+    def test_a_column_between_the_half_steps_is_refused(self):
+        for card in ({"id": "gauge", "width": 5.25}, {"id": "gauge", "dashboard_column": 0.1, "dashboard_row": 0},
+                     {"id": "gauge", "height": 4.5}):
+            with self.subTest(card=card):
+                self.assertIn("gauge", self.pipeline.update_dashboard_layout([card]))
+
+    def test_a_module_taking_whole_columns_refuses_a_half_one(self):
+        errors = self.pipeline.update_dashboard_layout([{"id": "panel", "width": 4.5}])
+
+        self.assertIn("panel", errors)
+        self.assertEqual(self.instance("panel").configuration.width, 6)
+
     def test_a_size_the_module_does_not_allow_is_refused(self):
         errors = self.pipeline.update_dashboard_layout([{"id": "gauge", "height": 13}])
 
@@ -283,11 +309,13 @@ class TestUpdateDashboardLayout(AppTestCase):
 
         self.assertEqual(errors, {"gauge": ["'dashboard' does not place a card on a dashboard."]})
 
-    def test_a_value_which_is_not_a_whole_number_is_refused(self):
-        for value in ("3", 2.5, True):
+    def test_a_value_which_is_not_a_number_in_half_steps_is_refused(self):
+        for value in ("3", 2.25, True):
             with self.subTest(value=value):
                 errors = self.pipeline.update_dashboard_layout([{"id": "gauge", "width": value}])
-                self.assertIn("has to be a whole number", errors["gauge"][0])
+                self.assertIn("has to be a number in half steps", errors["gauge"][0])
+        errors = self.pipeline.update_dashboard_layout([{"id": "gauge", "height": 2.5}])
+        self.assertIn("has to be a whole number", errors["gauge"][0])
 
     def test_nothing_changes_if_one_card_is_refused(self):
         errors = self.pipeline.update_dashboard_layout(

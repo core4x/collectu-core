@@ -408,6 +408,70 @@ class OneOf(Validation):
                                        f"one of '{self.possibilities}' but was '{value}'."])
 
 
+
+CSS_COLORS: tuple[str, ...] = ("Transparent", "AliceBlue", "AntiqueWhite", "Aqua", "Aquamarine", "Azure", "Beige",
+                               "Bisque", "Black", "BlanchedAlmond", "Blue", "BlueViolet", "Brown", "BurlyWood",
+                               "CadetBlue", "Chartreuse", "Chocolate", "Coral", "CornflowerBlue", "Cornsilk",
+                               "Crimson", "Cyan", "DarkBlue", "DarkCyan", "DarkGoldenRod", "DarkGray", "DarkGrey",
+                               "DarkGreen", "DarkKhaki", "DarkMagenta", "DarkOliveGreen", "DarkOrange", "DarkOrchid",
+                               "DarkRed", "DarkSalmon", "DarkSeaGreen", "DarkSlateBlue", "DarkSlateGray",
+                               "DarkSlateGrey", "DarkTurquoise", "DarkViolet", "DeepPink", "DeepSkyBlue", "DimGray",
+                               "DimGrey", "DodgerBlue", "FireBrick", "FloralWhite", "ForestGreen", "Fuchsia",
+                               "Gainsboro", "GhostWhite", "Gold", "GoldenRod", "Gray", "Grey", "Green", "GreenYellow",
+                               "HoneyDew", "HotPink", "IndianRed", "Indigo", "Ivory", "Khaki", "Lavender",
+                               "LavenderBlush", "LawnGreen", "LemonChiffon", "LightBlue", "LightCoral", "LightCyan",
+                               "LightGoldenRodYellow", "LightGray", "LightGrey", "LightGreen", "LightPink",
+                               "LightSalmon", "LightSeaGreen", "LightSkyBlue", "LightSlateGray", "LightSlateGrey",
+                               "LightSteelBlue", "LightYellow", "Lime", "LimeGreen", "Linen", "Magenta", "Maroon",
+                               "MediumAquaMarine", "MediumBlue", "MediumOrchid", "MediumPurple", "MediumSeaGreen",
+                               "MediumSlateBlue", "MediumSpringGreen", "MediumTurquoise", "MediumVioletRed",
+                               "MidnightBlue", "MintCream", "MistyRose", "Moccasin", "NavajoWhite", "Navy", "OldLace",
+                               "Olive", "OliveDrab", "Orange", "OrangeRed", "Orchid", "PaleGoldenRod", "PaleGreen",
+                               "PaleTurquoise", "PaleVioletRed", "PapayaWhip", "PeachPuff", "Peru", "Pink", "Plum",
+                               "PowderBlue", "Purple", "RebeccaPurple", "Red", "RosyBrown", "RoyalBlue",
+                               "SaddleBrown", "Salmon", "SandyBrown", "SeaGreen", "SeaShell", "Sienna", "Silver",
+                               "SkyBlue", "SlateBlue", "SlateGray", "SlateGrey", "Snow", "SpringGreen", "SteelBlue",
+                               "Tan", "Teal", "Thistle", "Tomato", "Turquoise", "Violet", "Wheat", "White",
+                               "WhiteSmoke", "Yellow", "YellowGreen")
+"""The CSS colour names, as CSS spells them (and Transparent): what a dashboard card is coloured with."""
+HEX_COLOR: Pattern = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+"""A colour in hex: #rgb, #rrggbb or #rrggbbaa."""
+
+
+class Color(Validation):
+    """
+    Checks if the value is a colour: hex (#16a34a) or a CSS colour name in any case (green, Green), as a dashboard
+    card and a cockpit of collectu-hub-api take it. A name is given to the module as CSS_COLORS spells it.
+
+    Nothing else is a colour - neither an expression of CSS (`url(...)`, `rgb(...)`) nor a name of a theme - so a
+    colour can be put into a style as it is.
+    """
+    names = OneOf(possibilities=list(CSS_COLORS), case_sensitive=False)
+
+    def validate(self, field_name: str, value: Any):
+        """
+        Called by the __post_init__ of the module.
+
+        :param field_name: The field name.
+        :param value: The value of the field.
+
+        :raises ValidationError: with error messages as list if the validation was not successful.
+        """
+        if isinstance(value, str) and (HEX_COLOR.match(value) or self.names._spelled(value) in CSS_COLORS):
+            return
+        raise ValidationError([f"The value of the field '{field_name}' has to be a colour - hex (#16a34a) or a "
+                               f"CSS colour name (Green) - but was '{value}'."])
+
+    def normalize(self, value: Any) -> Any:
+        """
+        Called after a successful validation. What is returned is the value the module gets.
+
+        :param value: The valid value of the field.
+
+        :returns: A name as CSS_COLORS spells it, hex as it is.
+        """
+        return value if HEX_COLOR.match(value) else self.names.normalize(value)
+
 class Range(Validation):
     """
     Checks if the value is in between a min and max value (exclusive).
