@@ -209,5 +209,24 @@ class TestAdopt(unittest.TestCase):
         self.assertEqual(reached, [])
 
 
+class TestDescribeErrors(unittest.TestCase):
+    """
+    The errors of a refused configuration name the modules, whose ids alone tell the user little.
+    """
+
+    def test_each_module_is_named_by_its_entry(self):
+        errors = {"m1": ["First.", "Second."], "gone": ["Third."], "-": ["Fourth."]}
+        configuration = [{"id": "m1", "module_name": "outputs.test.collector_1", "name": "Line 1"}, "no module"]
+        self.assertEqual(utils.logging.describe_errors(errors, configuration),
+                         "'m1' (outputs.test.collector_1, 'Line 1'): ['First.', 'Second.']\n"
+                         "gone: ['Third.']\n"
+                         "-: ['Fourth.']")
+
+    def test_a_configuration_which_is_no_list_names_nothing(self):
+        for configuration in (None, "text", {"id": "m1"}):
+            with self.subTest(configuration=configuration):
+                self.assertEqual(utils.logging.describe_errors({"m1": ["Wrong."]}, configuration), "m1: ['Wrong.']")
+
+
 if __name__ == '__main__':
     unittest.main()

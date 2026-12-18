@@ -492,10 +492,14 @@ class TestChangingTheRunningConfiguration(AppTestCase):
         collector, spare = self.instance("collector"), self.instance("spare")
         updated = [dict(self.INITIAL[0], measurement="pressure"),
                    self.INITIAL[1],
-                   module_config("added", "outputs.test.collector_1")]
+                   module_config("added", "outputs.test.collector_1", name="Line 1")]
 
-        self.assertEqual(self.pipeline.update(json.dumps(updated)), {})
+        with self.assertLogs("collectu.pipeline", level="INFO") as logs:
+            self.assertEqual(self.pipeline.update(json.dumps(updated)), {})
 
+        self.assertIn("(removed: 'spare' (outputs.test.collector_1), "
+                      "restarted: 'source' (inputs.test.source_1.variable), "
+                      "added: 'added' (outputs.test.collector_1, 'Line 1'))", "\n".join(logs.output))
         self.assertEqual(self.instance("source").configuration.measurement, "pressure")
         self.assertIs(self.instance("collector"), collector, "An unchanged module was restarted.")
         self.assertNotIn("spare", self.pipeline.modules)
@@ -852,17 +856,17 @@ class TestLeakedThreads(GlobalStateTestCase):
             self._thread(name)
 
         self.assertEqual(Pipeline._alive_module_threads(["m1"]), [])
-        self.assertEqual(Pipeline._report_leaked_threads(module_ids=["m1"], timeout=3), [])
+        self.assertEqual(Pipeline()._report_leaked_threads(module_ids=["m1"], timeout=3), [])
 
     def test_a_leaked_thread_is_reported(self):
         self.patch_config(EXC_INFO=False)
         self._thread("Start_m1")
 
         with self.assertLogs("collectu.pipeline", level="WARNING") as logs:
-            leaked = Pipeline._report_leaked_threads(module_ids=["m1"], timeout=3)
+            leaked = Pipeline()._report_leaked_threads(module_ids=["m1"], timeout=3)
 
         self.assertEqual(leaked, ["Start_m1"])
-        self.assertIn("Thread 'Start_m1' did not end within 3 s", logs.output[0])
+        self.assertIn("Thread 'Start_m1' of module 'm1' did not end within 3 s", logs.output[0])
         self.assertIn("Set the environment variable EXC_INFO", logs.output[-1])
 
     def test_where_a_leaked_thread_is_stuck_is_reported_with_exc_info(self):
@@ -870,14 +874,14 @@ class TestLeakedThreads(GlobalStateTestCase):
         self._thread("Start_m1")
 
         with self.assertLogs("collectu.pipeline", level="WARNING") as logs:
-            Pipeline._report_leaked_threads(module_ids=["m1"], timeout=3)
+            Pipeline()._report_leaked_threads(module_ids=["m1"], timeout=3)
 
         self.assertEqual(len(logs.output), 1)
         self.assertIn("It is currently at:", logs.output[0])
         self.assertIn("wait", logs.output[0])
 
     def test_nothing_is_reported_without_a_leaked_thread(self):
-        self.assertEqual(Pipeline._report_leaked_threads(module_ids=["m1"], timeout=3), [])
+        self.assertEqual(Pipeline()._report_leaked_threads(module_ids=["m1"], timeout=3), [])
 
 
 class TestRetryOfAFailingStart(AppTestCase):
@@ -1004,7 +1008,8 @@ class TestChangesByModules(AppTestCase):
 
         self.assertEqual(results, [{"manager": ["The module was stopped, so it can no longer change the pipeline."]}])
         self.assertNotIn("added", self.pipeline.modules)
-        self.assertIn("Module 'manager' was stopped, so it can no longer change the pipeline.", "\n".join(logs.output))
+        self.assertIn("Module 'manager' (outputs.test.manager_1) was stopped, so it can no longer change the "
+                      "pipeline.", "\n".join(logs.output))
 
     def test_changes_from_several_threads_are_taken_one_at_a_time(self):
         """
@@ -1079,7 +1084,7 @@ class TestStopWithAModuleWhichDoesNotStop(AppTestCase):
         with self.assertLogs("collectu.pipeline", level="ERROR") as logs:
             pipeline.stop()
 
-        self.assertIn("did not return within 0.3 s: collector.", "\n".join(logs.output))
+        self.assertIn("did not return within 0.3 s: 'collector' (outputs.test.collector_1).", "\n".join(logs.output))
         self.assertEqual(self.pipeline.modules, {})
 
 
@@ -1105,6 +1110,24 @@ class _Card(AbstractProcessorModule):
         return data
 
 
+class _Trainer(AbstractProcessorModule):
+    """
+    A processor without a card of its own, which adds one per result it has.
+    """
+    description = "A trainer of the tests."
+
+    @dataclass
+    class Configuration(models.ProcessorModule):
+        """
+        The configuration model of the module.
+        """
+
+    def _run(self, data: models.Data) -> models.Data:
+        for key in data.fields:
+            self.add_card(key, type="xy_list", dashboard="Training").show(y_keys=[key], data=data.__dict__)
+        return data
+
+
 class _Mask(_Card):
     """
     A processor with a dashboard parameter but no card, as an input mask has.
@@ -1113,14 +1136,15 @@ class _Mask(_Card):
     card = None
 
 
-class TestCardModules(AppTestCase):
+class TestCards(AppTestCase):
     """
-    The cards of the dashboards are the running modules whose class declares a card, and only those.
+    The cards of the dashboards are those of the running modules, and only those.
     """
 
     def setUp(self):
         super().setUp()
-        data_layer.registered_modules.update({"processors.test.card_1": _Card, "processors.test.mask_1": _Mask})
+        data_layer.registered_modules.update({"processors.test.card_1": _Card, "processors.test.mask_1": _Mask,
+                                              "processors.test.trainer_1": _Trainer})
         self.create_pipeline()
 
     def test_adding_a_card_module_lists_it_and_removing_it_takes_it_away(self):
@@ -1130,16 +1154,16 @@ class TestCardModules(AppTestCase):
             [module_config("card", "processors.test.card_1"), module_config("mask", "processors.test.mask_1")]))
 
         self.assertEqual(errors, {})
-        self.assertEqual(self.pipeline.card_modules(), [self.instance("card")])
+        self.assertEqual(self.pipeline.cards(), [self.instance("card").own_card])
         self.assertEqual(self.pipeline.remove_modules(["card"]), {})
-        self.assertEqual(self.pipeline.card_modules(), [])
+        self.assertEqual(self.pipeline.cards(), [])
 
     def test_a_card_module_switched_off_is_listed(self):
         content = [module_config("card", "processors.test.card_1", active=False)]
 
         self.assertEqual(self.pipeline.load(json.dumps(content)), {})
 
-        self.assertEqual([module.configuration.id for module in self.pipeline.card_modules()], ["card"])
+        self.assertEqual([card.id for card in self.pipeline.cards()], ["card"])
 
     def test_reloading_lists_each_card_once_with_the_new_instance(self):
         content = json.dumps([module_config("card", "processors.test.card_1")])
@@ -1148,8 +1172,25 @@ class TestCardModules(AppTestCase):
 
         self.assertEqual(self.pipeline.load(content), {})
 
-        self.assertEqual(self.pipeline.card_modules(), [self.instance("card")])
+        self.assertEqual(self.pipeline.cards(), [self.instance("card").own_card])
         self.assertIsNot(self.instance("card"), first)
+
+    def test_a_module_adds_cards_while_it_processes_data(self):
+        self.assertEqual(self.pipeline.load(json.dumps([module_config("trainer", "processors.test.trainer_1")])), {})
+        configuration = list(self.pipeline.configuration_dict)
+
+        for _ in range(2):
+            processed = self.pipeline.data_changes.version
+            self.instance("trainer").run(models.Data(measurement="m", fields={"loss": [3, 2, 1]}))
+            self.assertTrue(wait_for(lambda: self.pipeline.data_changes.version > processed))
+
+        self.assertEqual([card.id for card in self.pipeline.cards()], ["trainer-loss"], "Training again adds none.")
+        self.assertEqual(self.pipeline.card("trainer-loss").content["data"]["fields"], {"loss": [3, 2, 1]})
+        self.assertEqual(self.pipeline.configuration_dict, configuration, "The configuration is the user's.")
+
+        self.pipeline.stop()
+
+        self.assertEqual(self.pipeline.cards(), [])
 
 
 if __name__ == '__main__':

@@ -23,10 +23,12 @@ import models
 import utils.logging
 from changes import Changes
 from metrics import metrics_registry
-from modules.base.base import current_module
+from modules.base.base import current_module, describe_module
+from modules.base.card import Card
 from modules.base.inputs.base import AbstractInputModule, AbstractTagModule, AbstractVariableModule
 from modules.base.outputs.base import AbstractOutputModule
 from modules.base.processors.base import AbstractProcessorModule
+from utils.logging import describe_configuration, describe_errors
 
 logger = logging.getLogger(config.APP_NAME.lower() + '.' + __name__)
 
@@ -134,7 +136,8 @@ class Pipeline:
         module_id = caller.configuration.id
         if caller.active and self.modules.get(module_id) is caller:
             return None
-        logger.warning("Module '{0}' was stopped, so it can no longer change the pipeline.".format(module_id))
+        logger.warning("Module {0} was stopped, so it can no longer change the pipeline."
+                       .format(describe_configuration(caller.configuration)))
         return {module_id: ["The module was stopped, so it can no longer change the pipeline."]}
 
     @property
@@ -173,18 +176,31 @@ class Pipeline:
         if self.library is not None:
             self.library.autosave(copy.deepcopy(configuration_dict), description)
 
-    def card_modules(self) -> list:
+    def cards(self) -> list[Card]:
         """
-        The running modules showing a card on a dashboard: those whose class declares one (`card`), from the moment
-        they are created, so the dashboard holds the place of a card before it shows anything.
+        The cards on the dashboards: those of the running modules. The own card of a module is among them from the
+        moment the module is created, so the dashboard holds its place before it shows anything.
 
-        :returns: The modules, in the order they were created.
+        :returns: The cards, in the order their modules were created.
         """
-        return [module for module in self.modules.copy().values() if getattr(type(module), "card", None)]
+        return [card for module in self.modules.copy().values() for card in module.cards.copy().values()]
+
+    def card(self, card_id: str) -> Optional[Card]:
+        """
+        A card on a dashboard.
+
+        :param card_id: The id of the card.
+        :returns: The card. None if no running module has it.
+        """
+        # The own card of a module has the id of the module: the one read for every frame of a camera.
+        module = self.modules.get(card_id)
+        if module is not None and card_id in module.cards:
+            return module.cards[card_id]
+        return next((card for card in self.cards() if card.id == card_id), None)
 
     def dashboard_card_ids(self) -> set[str]:
         """
-        The running modules which show a card on a dashboard.
+        The running modules which show a card of their own on a dashboard - the ones a user can place.
 
         A module showing a card declares the dashboard it is on: `dashboard` is the one parameter every one of them has
         - a chart, a button, a switch and an input mask alike. That is what decides it, not the name of the module, so a
@@ -198,10 +214,8 @@ class Pipeline:
 
         :returns: Their ids.
         """
-        ids = {module.configuration.id for module in self.card_modules()}
-        ids.update(module_id for module_id, module in self.modules.copy().items()
-                   if declares_dashboard(module.configuration))
-        return ids
+        return {module_id for module_id, module in self.modules.copy().items()
+                if module.own_card is not None or declares_dashboard(module.configuration)}
 
     def module_states(self) -> list[dict[str, Any]]:
         """
@@ -252,13 +266,19 @@ class Pipeline:
         """
         if not bool(int(os.environ.get('AUTO_START', '1'))):
             return
-        errors = self.load_file()
+        filename = os.environ.get('CONFIG', 'configuration.yml')
+        errors = self.load_file(filename)
         if errors:
+            try:
+                # Read again, since a refused configuration is not kept: only for the names of its modules.
+                configuration = configuration_validation.parse_configuration(configuration_library.read_file(filename))
+            except Exception:
+                # Reading it is what failed, which the errors say.
+                configuration = []
             logger.critical("Could not load and start the configuration. "
                             "Please fix the configuration file and reload it.")
             logger.critical("The following errors occurred while trying to "
-                            "deserialize the configuration:\n" +
-                            "\n".join("{}: {}".format(k, v) for k, v in errors.items()))
+                            "deserialize the configuration:\n" + describe_errors(errors, configuration))
 
     @_changes_the_pipeline
     def load(self, content: str) -> dict[str, list[str]]:
@@ -328,8 +348,8 @@ class Pipeline:
                 ranked.append(((not getattr(module_config, "is_buffer", False), kind, -module_config.start_priority),
                                module_config))
             elif module_config.id not in self.modules:
-                logger.error("Could not start module '{0}' with the id '{1}': {2}"
-                             .format(module_config.module_name, module_config.id,
+                logger.error("Could not start module {0}: {1}"
+                             .format(describe_configuration(module_config),
                                      "it is not installed." if module_class is None else
                                      "it is neither an input, variable, tag, processor nor output module."))
         return [module_config for _, module_config in sorted(ranked, key=lambda item: item[0])]
@@ -408,8 +428,8 @@ class Pipeline:
                     # and with it the request which triggered it, forever.
                     t.join(timeout=config.STOP_TIMEOUT)
                     if t.is_alive():
-                        logger.error("The stop routine of module '{0}' with the id '{1}' did not return within {2} s."
-                                     .format(module.configuration.module_name, module_id, config.STOP_TIMEOUT))
+                        logger.error("The stop routine of module {0} did not return within {1} s."
+                                     .format(describe_configuration(module.configuration), config.STOP_TIMEOUT))
                         self._report_leaked_threads(module_ids=[module_id], timeout=config.STOP_TIMEOUT)
 
                     # The configuration is unchanged, so it is not taken on again: its version - which tells the hub
@@ -426,10 +446,10 @@ class Pipeline:
                     self._join(starting, timeout=LEAK_GRACE)
                     running = [name for name, thread in starting if thread.is_alive()]
                     if running:
-                        logger.error("Could not restart module '{0}' with the id '{1}': its previous start routine "
-                                     "is still running ({2}). Restarting now would run the module twice. "
+                        logger.error("Could not restart module {0}: its previous start routine "
+                                     "is still running ({1}). Restarting now would run the module twice. "
                                      "Please try again once it has ended."
-                                     .format(module.configuration.module_name, module_id, ", ".join(running)))
+                                     .format(describe_configuration(module.configuration), ", ".join(running)))
                         self._report_leaked_threads(module_ids=[module_id], timeout=config.STOP_TIMEOUT)
                         return {module_id: ["The previous start routine of the module is still running. "
                                             "Please try again."]}
@@ -445,19 +465,19 @@ class Pipeline:
                 if module_config is None:
                     return {module_id: ["Module '{0}' does not exist. Please provide a module_config to start it."
                                         .format(module_id)]}
-                logger.info("Module '{0}' does not exist yet. Starting fresh.".format(module_id))
+                logger.info("Module {0} does not exist yet. Starting fresh."
+                            .format(describe_configuration(module_config)))
                 errors = self.add_modules(
                     content=json.dumps([module_config], default=lambda o: o.__dict__))
                 if errors:
                     return errors
 
-            logger.info("Successfully started module '{0}' with the id '{1}'."
-                        .format(self.modules[module_id].configuration.module_name,
-                                self.modules[module_id].configuration.id))
+            logger.info("Successfully started module {0}.".format(describe_module(module_id, self)))
             return {}
 
         except Exception as e:
-            logger.error("Unexpected error while trying to start module '{0}': {1}".format(module_id, str(e)),
+            logger.error("Unexpected error while trying to start module {0}: {1}"
+                         .format(describe_module(module_id, self), str(e)),
                          exc_info=config.EXC_INFO)
             return {module_id or "-": ["Unexpected error while trying to start module: {0}".format(str(e))]}
 
@@ -473,12 +493,12 @@ class Pipeline:
         """
         try:
             if module_id not in self.modules:
-                logger.warning("Could not stop module '{0}': module does not exist.".format(module_id))
+                logger.warning("Could not stop module {0}: module does not exist."
+                               .format(describe_module(module_id, self)))
                 return {}
 
             module = self.modules[module_id]
-            logger.debug("Trying to stop module '{0}' with the id '{1}'."
-                         .format(module.configuration.module_name, module.configuration.id))
+            logger.debug("Trying to stop module {0}.".format(describe_configuration(module.configuration)))
             t = threading.Thread(target=self._stop_module,
                                  args=(module,),
                                  daemon=True,
@@ -486,18 +506,17 @@ class Pipeline:
             t.start()
             t.join(timeout=config.STOP_TIMEOUT)
             if t.is_alive():
-                logger.error("Could not stop module '{0}' with id '{1}'."
-                             .format(module.configuration.module_name, str(module.configuration.id)))
+                logger.error("Could not stop module {0}.".format(describe_configuration(module.configuration)))
                 self._report_leaked_threads(module_ids=[module_id], timeout=config.STOP_TIMEOUT)
                 return {module_id: ["Could not stop module within time."]}
             else:
-                logger.info("Successfully stopped module '{0}' with the id '{1}'."
-                            .format(module.configuration.module_name, str(module.configuration.id)))
+                logger.info("Successfully stopped module {0}.".format(describe_configuration(module.configuration)))
                 # The stop routine returned, but the start loop of the module may still be running.
                 self._report_leaked_threads(module_ids=[module_id], timeout=config.STOP_TIMEOUT)
             return {}
         except Exception as e:
-            logger.error("Unexpected error while trying to stop module '{0}': {1}".format(module_id, str(e)),
+            logger.error("Unexpected error while trying to stop module {0}: {1}"
+                         .format(describe_module(module_id, self), str(e)),
                          exc_info=config.EXC_INFO)
             return {module_id: ["Unexpected error while trying to stop module: {0}".format(str(e))]}
 
@@ -515,8 +534,7 @@ class Pipeline:
         :param module: The module to stop.
         """
         try:
-            logger.debug("Trying to stop module '{0}' with the id '{1}'."
-                         .format(module.configuration.module_name, module.configuration.id))
+            logger.debug("Trying to stop module {0}.".format(describe_configuration(module.configuration)))
             module.work_off_inbox()
             module.active = False
             # The module is no longer ready to process data - its stop routine releases
@@ -526,9 +544,8 @@ class Pipeline:
             # is awaited on the event loop of the module, which its start and _run use as well.
             module.stop()
         except Exception as e:
-            logger.error("Could not stop module '{0}' with the id '{1}': {2}"
-                         .format(module.configuration.module_name, module.configuration.id,
-                                 str(e)), exc_info=config.EXC_INFO)
+            logger.error("Could not stop module {0}: {1}"
+                         .format(describe_configuration(module.configuration), str(e)), exc_info=config.EXC_INFO)
 
     @staticmethod
     def _spawn_stop_threads(modules: dict[str, Any]) -> list[tuple[str, threading.Thread]]:
@@ -581,8 +598,7 @@ class Pipeline:
                  for name in ("Start_{0}", "Stop_{0}", "Inbox_{0}")}
         return [thread for thread in threading.enumerate() if (thread.name or "") in names]
 
-    @staticmethod
-    def _report_leaked_threads(module_ids: list[str], timeout: float) -> list[str]:
+    def _report_leaked_threads(self, module_ids: list[str], timeout: float) -> list[str]:
         """
         Log every thread which still belongs to one of the given modules after they were stopped.
 
@@ -604,9 +620,9 @@ class Pipeline:
         """
         # The calling thread may be one of them - a module which stops or removes itself - and can not wait for itself.
         current = threading.current_thread()
-        Pipeline._join([(thread.name, thread) for thread in Pipeline._alive_module_threads(module_ids)
-                        if thread is not current], timeout=LEAK_GRACE)
-        threads = [thread for thread in Pipeline._alive_module_threads(module_ids) if thread is not current]
+        self._join([(thread.name, thread) for thread in self._alive_module_threads(module_ids)
+                    if thread is not current], timeout=LEAK_GRACE)
+        threads = [thread for thread in self._alive_module_threads(module_ids) if thread is not current]
         if not threads:
             return []
 
@@ -626,9 +642,9 @@ class Pipeline:
                 frame = frames.get(thread.ident)
                 if frame is not None:
                     location = " It is currently at:\n{0}".format("".join(traceback.format_stack(frame)).rstrip())
-            logger.warning("Thread '{0}' did not end within {1} s and is leaked. It can not be killed and keeps "
-                           "holding whatever it is blocked on until the app is restarted.{2}"
-                           .format(name, timeout, location))
+            logger.warning("Thread '{0}' of module {1} did not end within {2} s and is leaked. It can not be killed "
+                           "and keeps holding whatever it is blocked on until the app is restarted.{3}"
+                           .format(name, describe_module(name.split("_", 1)[1], self), timeout, location))
 
         if leaked and not config.EXC_INFO:
             logger.warning("Set the environment variable EXC_INFO to true to log where the leaked thread(s) "
@@ -660,7 +676,8 @@ class Pipeline:
             unstopped = [module_id for module_id, t in stop_threads if t.is_alive()]
             if unstopped:
                 logger.error("The stop routine of {0} of {1} module(s) did not return within {2} s: {3}."
-                             .format(len(unstopped), len(stop_threads), config.STOP_TIMEOUT, ", ".join(unstopped)))
+                             .format(len(unstopped), len(stop_threads), config.STOP_TIMEOUT,
+                                     ", ".join(describe_module(module_id, self) for module_id in unstopped)))
 
             # Report every thread which is still running, not just the ones whose stop routine hung.
             # A module whose stop returned cleanly can still have left its start loop behind.
@@ -703,10 +720,14 @@ class Pipeline:
             stopped = self._replace_modules(configuration, configuration_dict,
                                             {module_id for module_id, module in current.items()
                                              if updated.get(module_id) != module})
+
+            def describe(module_ids: set[str], entries: dict[str, dict]) -> str:
+                return ", ".join(describe_configuration(entries[module_id]) for module_id in sorted(module_ids)) or "-"
+
             logger.info("Successfully updated the configuration (removed: {0}, restarted: {1}, added: {2})."
-                        .format(", ".join(sorted(set(current) - set(updated))) or "-",
-                                ", ".join(sorted(stopped & set(current) & set(updated))) or "-",
-                                ", ".join(sorted(set(updated) - set(current))) or "-"))
+                        .format(describe(set(current) - set(updated), current),
+                                describe(stopped & set(current) & set(updated), updated),
+                                describe(set(updated) - set(current), updated)))
             return {}
         except Exception as e:
             logger.error("Unexpected error while trying to update the configuration: {0}".format(str(e)),
@@ -742,7 +763,8 @@ class Pipeline:
         unstopped = [module_id for module_id, thread in stop_threads if thread.is_alive()]
         if unstopped:
             logger.error("The stop routine of {0} of {1} module(s) did not return within {2} s: {3}."
-                         .format(len(unstopped), len(stop_threads), config.STOP_TIMEOUT, ", ".join(unstopped)))
+                         .format(len(unstopped), len(stop_threads), config.STOP_TIMEOUT,
+                                     ", ".join(describe_module(module_id, self) for module_id in unstopped)))
             self._report_leaked_threads(module_ids=unstopped, timeout=config.STOP_TIMEOUT)
         for module_id in modules:
             self._forget_module(module_id)
@@ -755,7 +777,7 @@ class Pipeline:
 
     def _forget_module(self, module_id: str):
         """
-        Take a module out of the pipeline: the module - and with it its card on the dashboard - its last log, and
+        Take a module out of the pipeline: the module - and with it its cards on the dashboards - its last log, and
         the buffer if it is the buffer. The module has to be stopped by the caller.
 
         :param module_id: The id of the module.
@@ -1004,33 +1026,32 @@ class Pipeline:
                     # The module was stopped while its start method was running, and the start method raised
                     # because of that - its connection was closed by the stop method, or it was cancelled when
                     # the event loop of the module was closed. Neither is a failure, and nothing is retried.
-                    logger.debug("The start method of module '{0}' with the id '{1}' ended with an error after the "
-                                 "module was stopped: {2}"
-                                 .format(module.configuration.module_name, module.configuration.id, repr(e)))
+                    logger.debug("The start method of module {0} ended with an error after the module was stopped: {1}"
+                                 .format(describe_configuration(module.configuration), repr(e)))
                     break
                 # Kept for the api, which reports it when a configuration is started.
                 module.start_error = str(e)
-                logger.error("Could not start module '{0}' with the id '{1}'. Retrying in {2} seconds: {3}"
-                             .format(module.configuration.module_name, module.configuration.id,
-                                     config.RETRY_INTERVAL, str(e)), exc_info=config.EXC_INFO)
+                logger.error("Could not start module {0}. Retrying in {1} seconds: {2}"
+                             .format(describe_configuration(module.configuration), config.RETRY_INTERVAL, str(e)),
+                             exc_info=config.EXC_INFO)
                 # Not time.sleep: a module stopped meanwhile ends this thread at once, rather than keeping it alive -
                 # and reported as leaked - for the rest of the interval.
                 if module._stopped_within(config.RETRY_INTERVAL):
                     break
                 retries += 1
-                logger.error("Retrying to start module '{0}' with the id '{1}' in the {2} attempt."
-                             .format(module.configuration.module_name, module.configuration.id, str(retries)))
+                logger.error("Retrying to start module {0} in the {1} attempt."
+                             .format(describe_configuration(module.configuration), str(retries)))
             else:
                 # The start method returned without raising, so the module is ready to process
                 # data. Modules whose start method blocks for the lifetime of the module never
                 # get here and report their readiness themselves.
                 module.started.set()
                 if retries > 0:
-                    logger.info("Successfully started module '{0}' with the id '{1}' after {2} retries."
-                                .format(module.configuration.module_name, module.configuration.id, retries))
+                    logger.info("Successfully started module {0} after {1} retries."
+                                .format(describe_configuration(module.configuration), retries))
                 else:
-                    logger.debug("Successfully started module '{0}' with the id '{1}'."
-                                 .format(module.configuration.module_name, module.configuration.id))
+                    logger.debug("Successfully started module {0}."
+                                 .format(describe_configuration(module.configuration)))
                 # The module seems to handle exceptions during the execution by itself,
                 # so we never try to restart it.
                 break
@@ -1043,7 +1064,8 @@ class Pipeline:
         :param module_config: The configuration of the module.
         """
         if module_config.id in self.modules:
-            logger.info("Module '{0}' already exists. Skipping starting procedure...".format(str(module_config.id)))
+            logger.info("Module {0} already exists. Skipping starting procedure..."
+                        .format(describe_configuration(module_config)))
             return
         try:
             module = data_layer.registered_modules.get(module_config.module_name)
@@ -1064,10 +1086,9 @@ class Pipeline:
                              daemon=True,
                              name="Start_{0}".format(module_config.id)).start()
         except ImportError:
-            logger.critical("Could not start module '{0}' with the id '{1}'. Import of third party packages failed."
-                            .format(module_config.module_name, module_config.id))
+            logger.critical("Could not start module {0}. Import of third party packages failed."
+                            .format(describe_configuration(module_config)))
         except Exception as e:
-            logger.critical("Something unexpected went wrong while trying to start module '{0}' "
-                            "with the id '{1}': {2}"
-                            .format(module_config.module_name, module_config.id, str(e)),
+            logger.critical("Something unexpected went wrong while trying to start module {0}: {1}"
+                            .format(describe_configuration(module_config), str(e)),
                             exc_info=config.EXC_INFO)

@@ -226,7 +226,7 @@ class TestUpdateDashboardLayout(AppTestCase):
                                                          "dashboard_row": 2}])
 
         self.assertEqual(errors, {})
-        self.assertNotIn(self.instance("form"), self.pipeline.card_modules())
+        self.assertIsNone(self.pipeline.card("form"))
         self.assertEqual((self.instance("form").configuration.dashboard_column,
                           self.instance("form").configuration.dashboard_row), (0, 2))
 

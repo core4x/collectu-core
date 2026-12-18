@@ -7,11 +7,13 @@ import json
 import os
 import struct
 import unittest
+import urllib.parse
 from types import SimpleNamespace
 from unittest import mock
 
 # Internal imports.
 from modules.base.base import AbstractModule
+from modules.base.card import Card
 from test.helpers import GlobalStateTestCase
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -39,18 +41,18 @@ class _CardTestCase(GlobalStateTestCase):
     Runs each test with modules showing a card, made by `card`.
     """
 
-    def card(self, module_id: str, card_content: dict | None = None, card_type: str = "text") -> AbstractModule:
+    def card(self, module_id: str, content: dict | None = None, card_type: str = "text") -> Card:
         """
-        A running module whose class declares a card of `card_type`, showing `card_content` if it is given.
+        The own card of a running module whose class declares one of `card_type`, showing `content` if it is given.
         """
         module_class = type("_Card", (AbstractModule,), {"card": card_type})
         module = module_class(SimpleNamespace(id=module_id, module_name="processors.dashboard.test", active=True,
                                               links=[], dashboard="Robot", width=4, height=3, start_priority=0,
                                               name=module_id, description=""))
-        if card_content is not None:
-            module.card_content = card_content
+        if content is not None:
+            module.own_card.content = content
         self.put(module_id, module)
-        return module
+        return module.own_card
 
 
 def header(frame: bytes) -> dict:
@@ -114,6 +116,17 @@ class TestServeCard(_CardTestCase):
 
         return asyncio.run(scenario())
 
+    def test_a_card_which_can_not_be_sent_is_named_in_the_log(self):
+        self.card("camera", {"type": "text", "value": 1})
+        socket = FakeSocket()
+        socket.send_bytes = mock.AsyncMock(side_effect=RuntimeError("gone"))
+
+        with self.assertLogs(dashboard_cards.logger, level="DEBUG") as logs:
+            asyncio.run(asyncio.wait_for(dashboard_cards.serve_card(socket, self.pipeline, "camera"), 2))
+
+        self.assertIn("The card 'camera' (processors.dashboard.test, 'camera') is no longer sent: gone",
+                      "\n".join(logs.output))
+
     def test_the_first_frame_carries_the_private_keys_and_later_ones_do_not(self):
         camera = self.card("camera", {"type": "text", "value": 1, "_history": [1, 2]})
 
@@ -121,7 +134,7 @@ class TestServeCard(_CardTestCase):
             first = await socket.frame()
             self.assertEqual(first["payload"]["_history"], [1, 2])
             socket.say(ack=first["version"])
-            camera.card_content = {"type": "text", "value": 2, "_history": [1, 2, 3]}
+            camera.content = {"type": "text", "value": 2, "_history": [1, 2, 3]}
             second = await socket.frame()
             self.assertEqual(second["payload"], {"type": "text", "value": 2})
 
@@ -132,9 +145,9 @@ class TestServeCard(_CardTestCase):
 
         async def page(socket):
             await socket.frame()
-            camera.card_content = {"type": "text", "value": 2}
+            camera.content = {"type": "text", "value": 2}
             await socket.frame()
-            camera.card_content = {"type": "text", "value": 3}
+            camera.content = {"type": "text", "value": 3}
             self.assertTrue(await socket.nothing(), "A third frame went out before the first was drawn.")
 
         self.run_page("camera", page)
@@ -144,10 +157,10 @@ class TestServeCard(_CardTestCase):
 
         async def page(socket):
             first = await socket.frame()
-            camera.card_content = {"type": "text", "value": 2}
+            camera.content = {"type": "text", "value": 2}
             await socket.frame()
             for value in (3, 4, 5):
-                camera.card_content = {"type": "text", "value": value}
+                camera.content = {"type": "text", "value": value}
             socket.say(ack=first["version"])
             self.assertEqual((await socket.frame())["payload"]["value"], 5)
 
@@ -160,9 +173,9 @@ class TestServeCard(_CardTestCase):
             first = await socket.frame()
             socket.say(paused=True, ack=first["version"])
             await asyncio.sleep(0.05)
-            camera.card_content = {"type": "text", "value": 2}
+            camera.content = {"type": "text", "value": 2}
             self.assertTrue(await socket.nothing())
-            camera.card_content = {"type": "text", "value": 3}
+            camera.content = {"type": "text", "value": 3}
             socket.say(paused=False)
             self.assertEqual((await socket.frame())["payload"]["value"], 3)
 
@@ -198,11 +211,43 @@ class TestServeCard(_CardTestCase):
             socket.say(ack=first["version"])
             del self.pipeline.modules["camera"]
             new = self.card("camera")
-            new.card_content = {"type": "text", "value": 2}
+            new.content = {"type": "text", "value": 2}
             self.assertEqual((await socket.frame())["payload"]["value"], 2)
             self.assertIsNone(socket.closed)
 
         self.run_page("camera", page)
+
+    def test_a_card_a_module_added_is_sent_until_its_module_goes_away(self):
+        self.card("camera")
+        added = self.pipeline.modules["camera"].add_card("faces", type="text")
+
+        async def page(socket):
+            added.show(value=1)
+            first = await socket.frame()
+            self.assertEqual((first["payload"]["id"], first["payload"]["value"]), ("camera-faces", 1))
+            del self.pipeline.modules["camera"]
+            for _ in range(40):
+                if socket.closed is not None:
+                    break
+                await asyncio.sleep(0.05)
+
+        with mock.patch.object(dashboard_cards, "CHECK_INTERVAL_SECONDS", 0.05):
+            self.assertEqual(self.run_page("camera-faces", page).closed, 4404)
+
+    def test_a_card_added_again_is_followed(self):
+        self.card("camera")
+        module = self.pipeline.modules["camera"]
+        module.add_card("faces", type="text").show(value=1)
+
+        async def page(socket):
+            first = await socket.frame()
+            socket.say(ack=first["version"])
+            module.add_card("faces", type="text").show(value=2)
+            second = await socket.frame()
+            self.assertEqual(second["payload"]["value"], 2)
+            self.assertGreater(second["version"], first["version"])
+
+        self.run_page("camera-faces", page)
 
     def test_an_unchanged_picture_is_not_sent_again(self):
         camera = self.card("camera", {"type": "text", "value": 1})
@@ -210,7 +255,7 @@ class TestServeCard(_CardTestCase):
         async def page(socket):
             first = await socket.frame()
             socket.say(ack=first["version"])
-            camera.card_content = {"type": "text", "value": 1}
+            camera.content = {"type": "text", "value": 1}
             self.assertTrue(await socket.nothing())
 
         self.run_page("camera", page)
@@ -222,7 +267,7 @@ class TestServeCard(_CardTestCase):
             first = await socket.frame()
             socket.say(ack=first["version"])
             # No assignment, so nothing is announced.
-            camera.card_content["value"] = 2
+            camera.content["value"] = 2
             self.assertEqual((await socket.frame(timeout=1))["payload"]["value"], 2)
 
         with mock.patch.object(dashboard_cards, "CHECK_INTERVAL_SECONDS", 0.05):
@@ -237,7 +282,7 @@ class TestServeCard(_CardTestCase):
             served = [asyncio.create_task(dashboard_cards.serve_card(socket, self.pipeline, "camera")) for socket in pages]
             for socket in pages:
                 socket.say(ack=(await socket.frame())["version"])
-            camera.card_content = {"type": "text", "value": 2}
+            camera.content = {"type": "text", "value": 2}
             for socket in pages:
                 await socket.frame()
             for socket in pages:
@@ -267,6 +312,16 @@ class TestCardEndpoint(_CardTestCase):
             frame = header(socket.receive_bytes())
 
         self.assertEqual(frame["payload"], {"type": "text", "value": 1})
+
+    def test_the_key_of_an_added_card_may_be_any_text(self):
+        self.card("camera")
+        self.pipeline.modules["camera"].add_card("belt 1/speed in m/s", type="text").show(value=1)
+
+        with self.client.websocket_connect("/api/v1/dashboard/cards/" +
+                                           urllib.parse.quote("camera-belt 1/speed in m/s", safe="")) as socket:
+            frame = header(socket.receive_bytes())
+
+        self.assertEqual(frame["payload"]["id"], "camera-belt 1/speed in m/s")
 
     def test_without_a_token_the_socket_is_closed_with_4401(self):
         os.environ["API_AUTHENTICATION"] = "1"
@@ -318,7 +373,7 @@ class TestCardTypesInTheLayout(_CardTestCase):
         self.card("camera", card_type="image")
         self.card("chart", {"type": "bar"}, card_type="bar")
 
-        layout = dashboard.dashboard_layout(self.pipeline.card_modules())
+        layout = dashboard.dashboard_layout(self.pipeline.cards())
 
         self.assertEqual([(module["id"], module["type"]) for module in layout["modules"]],
                          [("camera", "image"), ("chart", "bar")])

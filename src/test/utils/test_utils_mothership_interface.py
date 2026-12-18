@@ -197,8 +197,9 @@ class TestProcessTasks(GlobalStateTestCase):
     def test_a_configuration_which_can_not_be_loaded_is_reported(self):
         self.tasks_pipeline.load.return_value = {"source": ["Invalid."]}
         with self.assertLogs(utils.mothership_interface.logger, level="ERROR") as logs:
-            self._process({"command": "load", "configuration": []})
-        self.assertIn("source: ['Invalid.']", logs.output[0])
+            self._process({"command": "load", "configuration": [
+                {"id": "source", "module_name": "inputs.test.source_1.variable", "version": 1, "name": "Line 1"}]})
+        self.assertIn("'source' (inputs.test.source_1.variable, 'Line 1'): ['Invalid.']", logs.output[0])
 
     def test_save_writes_the_configuration_of_the_task(self):
         self._process({"command": "save", "configuration": []})

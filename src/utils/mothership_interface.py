@@ -22,6 +22,7 @@ import metrics
 import models
 import utils.updater
 import utils.hierarchy
+import utils.logging
 import utils.security
 import utils.resilient_session
 import utils.plugin_interface
@@ -496,7 +497,7 @@ def process_tasks(pipeline: "Pipeline", task: dict[str, str | list]):
         if errors:
             logger.error(
                 "The following errors occurred while trying to deserialize the configuration:\n" +
-                "\n".join("{}: {}".format(k, v) for k, v in errors.items()))
+                utils.logging.describe_errors(errors, task.get("configuration")))
     elif command == "save":
         success, error = configuration_library.save_file(json.dumps(task.get("configuration")))
         if not success:

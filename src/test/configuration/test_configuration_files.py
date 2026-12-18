@@ -395,10 +395,16 @@ class TestAutoStart(AppTestCase):
         self.assertEqual(set(self.pipeline.modules), {"source", "collector"})
 
     def test_an_invalid_configuration_file_is_reported_and_nothing_is_started(self):
-        self.write_configuration_file("press.yml", yaml.dump([dict(PIPELINE[0], links=["missing"])]))
-        with self.assertLogs("collectu.pipeline", level="CRITICAL"):
+        self.write_configuration_file("press.yml", yaml.dump([dict(PIPELINE[0], links=["missing"], name="Line 1")]))
+        with self.assertLogs("collectu.pipeline", level="CRITICAL") as logs:
             self.create_pipeline().auto_start()
         self.assertEqual(self.pipeline.modules, {})
+        self.assertIn("'{id}' ({module_name}, 'Line 1'): [".format(**PIPELINE[0]), logs.output[-1])
+
+    def test_a_missing_configuration_file_is_reported(self):
+        with self.assertLogs("collectu.pipeline", level="CRITICAL") as logs:
+            self.create_pipeline().auto_start()
+        self.assertIn("-: [\"Failed to load configuration file 'press.yml'", logs.output[-1])
 
     def test_without_auto_start_nothing_is_started(self):
         os.environ["AUTO_START"] = "0"

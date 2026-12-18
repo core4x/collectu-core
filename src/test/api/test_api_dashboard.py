@@ -14,6 +14,7 @@ import unittest
 # Internal imports.
 import data_layer
 from models.validations import Range
+from modules.base.card import Card, CardSettings
 from test.configuration.test_configuration_dashboard_layout import MODULES, PIPELINE
 from test.helpers import AppTestCase, GlobalStateTestCase, wait_for
 
@@ -36,20 +37,27 @@ except ImportError:
     api_available = False
 
 
-def visualization(module_id: str, card_content: dict | None = None, card: str | None = "text", **configuration):
+def visualization(module_id: str, card: str | None = "text", **configuration):
     """
     A dashboard module, as the stream reads it.
 
     :param module_id: The id of the module.
-    :param card_content: What the module shows, empty until its first data object.
-    :param card: The type of card its class declares; None for a module declaring none.
+    :param card: The type of its own card; None for a module without one.
     :param configuration: Parameters of the configuration besides the ones every dashboard module has.
     """
     values = dict(id=module_id, dashboard="Default", width=6, height=4, start_priority=0, active=True,
                   name=module_id, description="")
     values.update(configuration)
-    module_class = type("Visualization", (types.SimpleNamespace,), {"card": card})
-    return module_class(configuration=types.SimpleNamespace(**values), card_content=card_content or {})
+    configuration = types.SimpleNamespace(**values)
+    return types.SimpleNamespace(configuration=configuration,
+                                 cards={module_id: Card(module_id, card, configuration)} if card else {})
+
+
+def layout_of(*modules) -> list[dict]:
+    """
+    :returns: The layout of the cards of modules.
+    """
+    return dashboard.dashboard_layout([card for module in modules for card in module.cards.values()])["modules"]
 
 
 def run(pipeline, *modules):
@@ -128,8 +136,23 @@ class TestDashboardLayout(GlobalStateTestCase):
                                                          "height_limits": None, "start_priority": 3, "active": True,
                                                          "name": "Camera", "description": "The camera."}]})])
 
+    def test_a_card_a_module_added_is_in_the_layout_and_can_not_be_placed(self):
+        trainer = visualization("ae", card=None)
+        trainer.cards["ae-loss"] = Card("ae-loss", "xy_list", CardSettings(dashboard="Training", name="Loss", width=4))
+        run(self.pipeline, trainer)
+
+        sent = records(self.pipeline, Request(rounds=1))
+
+        # No position, not even None: the dashboard offers no way to move it, since nothing would keep it.
+        self.assertEqual(sent, [("layout", {"modules": [{"id": "ae-loss", "dashboard": "Training", "type": "xy_list",
+                                                         "width": 4, "height": 6, "width_limits": [1, 12],
+                                                         "height_limits": [1, 50], "start_priority": 0, "active": True,
+                                                         "name": "Loss", "description": ""}]})])
+
     def test_the_stream_sends_no_data_of_a_card(self):
-        run(self.pipeline, visualization("text", {"id": "text", "type": "text", "value": 1}))
+        text = visualization("text")
+        text.cards["text"].show(value=1)
+        run(self.pipeline, text)
 
         sent = records(self.pipeline, Request(rounds=3))
 
@@ -137,12 +160,10 @@ class TestDashboardLayout(GlobalStateTestCase):
         self.assertEqual(sent[0][1]["modules"][0]["type"], "text")
 
     def test_the_type_of_a_card_is_known_before_its_first_data(self):
-        modules = dashboard.dashboard_layout([visualization("camera", card_content=None, card="image")])["modules"]
+        self.assertEqual(layout_of(visualization("camera", card="image"))[0]["type"], "image")
 
-        self.assertEqual(modules[0]["type"], "image")
-
-    def test_a_module_declaring_no_card_is_none_whatever_it_shows(self):
-        run(self.pipeline, visualization("source", {"id": "source", "type": "text"}, card=None), visualization("text"))
+    def test_a_module_without_a_card_is_not_in_the_layout(self):
+        run(self.pipeline, visualization("source", card=None), visualization("text"))
 
         sent = records(self.pipeline, Request(rounds=1))
 
@@ -193,20 +214,18 @@ class TestDashboardLayout(GlobalStateTestCase):
         module = visualization("old")
         del module.configuration.height
 
-        modules = dashboard.dashboard_layout([module])["modules"]
-
-        self.assertIsNone(modules[0]["height"])
+        self.assertIsNone(layout_of(module)[0]["height"])
 
     def test_a_card_placed_by_the_user_is_laid_out_where_it_was_placed(self):
-        modules = dashboard.dashboard_layout([visualization("text", dashboard_column=6, dashboard_row=2),
-                                              visualization("free", dashboard_column=None, dashboard_row=None)])
-        placed = {module["id"]: (module["dashboard_column"], module["dashboard_row"]) for module in modules["modules"]}
+        modules = layout_of(visualization("text", dashboard_column=6, dashboard_row=2),
+                            visualization("free", dashboard_column=None, dashboard_row=None))
+        placed = {module["id"]: (module["dashboard_column"], module["dashboard_row"]) for module in modules}
 
         self.assertEqual(placed, {"text": (6, 2), "free": (None, None)})
 
     def test_a_version_of_a_module_which_cannot_be_placed_says_so_by_sending_no_position(self):
         # It predates the position: the dashboard places its card by its priority, and offers no way to move it.
-        modules = dashboard.dashboard_layout([visualization("old")])["modules"]
+        modules = layout_of(visualization("old"))
 
         self.assertNotIn("dashboard_column", modules[0])
         self.assertNotIn("dashboard_row", modules[0])
@@ -222,8 +241,7 @@ class TestDashboardLayout(GlobalStateTestCase):
             name: str = ""
             description: str = ""
 
-        chart = type("Chart", (types.SimpleNamespace,), {"card": "bar"})(configuration=Configuration())
-        modules = dashboard.dashboard_layout([chart])["modules"]
+        modules = dashboard.dashboard_layout([Card("chart", "bar", Configuration())])["modules"]
 
         self.assertEqual((modules[0]["width_limits"], modules[0]["height_limits"]), ([1, 12], [1, 12]))
 
@@ -238,7 +256,7 @@ class TestDashboardLayout(GlobalStateTestCase):
 
     def test_an_inactive_module_is_laid_out_as_inactive(self):
         # Registered all the same, but it never runs: the dashboard must not wait for its data.
-        modules = dashboard.dashboard_layout([visualization("on"), visualization("off", active=False)])["modules"]
+        modules = layout_of(visualization("on"), visualization("off", active=False))
 
         self.assertEqual([(module["id"], module["active"]) for module in modules], [("on", True), ("off", False)])
 
@@ -267,7 +285,7 @@ class TestUpdateLayout(AppTestCase):
             {"id": "old", "width": 4}]})
 
         self.assertEqual(response.status_code, 204)
-        layout = dashboard.dashboard_layout(self.pipeline.card_modules())
+        layout = dashboard.dashboard_layout(self.pipeline.cards())
         modules = {module["id"]: module for module in layout["modules"]}
         self.assertEqual((modules["gauge"]["dashboard_column"], modules["gauge"]["height"]), (4, 6))
         self.assertEqual(modules["gauge"]["height_limits"], [1, 12])

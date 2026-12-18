@@ -342,14 +342,15 @@ class TestTheThreadsOfTheInbox(GlobalStateTestCase):
 
     def test_a_thread_busy_for_too_long_is_reported(self):
         self.patch_config(SLOW_WORKER_TIMEOUT=0)
-        processor = self._processor()
+        processor = self._processor(name="Line 1")
         processor.release.clear()
         processor.run(self._data(0))
         self.assertTrue(processor.running.wait(TIMEOUT))
         time.sleep(0.01)
         with self.assertLogs(processor.logger, level="WARNING") as logs:
             processor.run(self._data(1))
-        self.assertIn("Worker for module 'processor' has been processing for", logs.output[0])
+        self.assertIn("Worker for module 'processor' (processors.test.module_1, 'Line 1') has been processing for",
+                      logs.output[0])
 
     def test_the_inbox_depth_is_reported(self):
         processor = self._processor()

@@ -15,6 +15,7 @@ from modules.base.base import AbstractModule, describe_module
 from modules.base.outputs.base import AbstractOutputModule
 from modules.base.processors.base import AbstractProcessorModule
 from test.helpers import wait_for
+from utils.logging import describe_configuration
 
 
 class _Module(AbstractModule):
@@ -141,6 +142,21 @@ class TestDescribeModule(_GlobalState):
         self.assertEqual(describe_module("missing", self.pipeline), "'missing'")
         self.put("bare", SimpleNamespace())
         self.assertEqual(describe_module("bare", self.pipeline), "'bare'")
+
+    def test_a_module_which_is_not_running_is_named_by_its_configuration(self):
+        self.pipeline._configuration = [SimpleNamespace(id="m1", module_name="outputs.test.collector_1", name="Line 1")]
+        self.assertEqual(describe_module("m1", self.pipeline), "'m1' (outputs.test.collector_1, 'Line 1')")
+        self.assertEqual(describe_module("missing", self.pipeline), "'missing'")
+
+    def test_a_configuration_is_described_alike_as_object_and_as_dict(self):
+        for entry, expected in (
+                ({"id": "m1", "module_name": "inputs.test.source_1", "name": "Line 1"},
+                 "'m1' (inputs.test.source_1, 'Line 1')"),
+                ({"id": "m1", "module_name": "inputs.test.source_1"}, "'m1' (inputs.test.source_1)"),
+                ({"id": "m1"}, "'m1'")):
+            with self.subTest(entry=entry):
+                self.assertEqual(describe_configuration(entry), expected)
+                self.assertEqual(describe_configuration(SimpleNamespace(**entry)), expected)
 
 
 class TestDropsAreRecorded(_GlobalState):

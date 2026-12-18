@@ -25,7 +25,9 @@ import models
 import utils.data_validation
 import utils.plugin_interface
 from metrics import Flow, current_flow, metrics_registry
+from modules.base.card import CARD_TYPES, Card, CardSettings, check_added_type
 from modules.base.inbox import STOP_FLUSH_SHARE, Delivery, Inbox, QueueMonitor
+from utils.logging import describe_configuration
 if TYPE_CHECKING:
     from pipeline import Pipeline
 
@@ -53,12 +55,9 @@ class DynamicVariableException(Exception):
 
 def describe_module(module_id: str, pipeline=None) -> str:
     """
-    Names a module in log messages: its id, followed by its module name and the name the user gave it, if any.
-    E.g. "'mu4ckw9ykcfmkdksdg' (inputs.general.user_input_1)" or "'mu4ckw9ykcfmkdksdg' (inputs.general.user_input_1,
-    'Line 1')".
-
-    The id alone tells the user little, but it is what other modules refer to. A module which is not in the pipeline
-    (not yet, or no longer) is named by its id alone. Never raises, since it is used while logging errors.
+    Names a module in log messages by its id (see `utils.logging.describe_configuration`). A module which is not running
+    is named by its entry in the configuration of the pipeline, and one which is not in there either by its id alone.
+    Never raises, since it is used while logging errors.
 
     :param module_id: The id of the module.
     :param pipeline: The pipeline the module runs in.
@@ -66,14 +65,11 @@ def describe_module(module_id: str, pipeline=None) -> str:
     """
     module = pipeline.modules.get(module_id) if pipeline is not None else None
     configuration = getattr(module, "configuration", None)
-    module_name = getattr(configuration, "module_name", None)
-    if not module_name:
-        return f"'{module_id}'"
-    details = [str(module_name)]
-    name = getattr(configuration, "name", None)
-    if name:
-        details.append(f"'{name}'")
-    return f"'{module_id}' ({', '.join(details)})"
+    if configuration is None:
+        # Not created yet, or not at all - e.g. since it is not installed.
+        configuration = next((entry for entry in getattr(pipeline, "configuration", None) or []
+                              if getattr(entry, "id", None) == module_id), None)
+    return f"'{module_id}'" if configuration is None else describe_configuration(configuration)
 
 
 class ModuleEventLoop:
@@ -96,11 +92,14 @@ class ModuleEventLoop:
 
     :param name: The id of the module owning the event loop.
     :param logger: The logger of that module.
+    :param description: What the module is called in messages (see `utils.logging.describe_configuration`). Its id by
+        default.
     """
 
-    def __init__(self, name: str, logger: logging.Logger):
+    def __init__(self, name: str, logger: logging.Logger, description: Optional[str] = None):
         self.name = name
         self.logger = logger
+        self.description = description or f"'{name}'"
         self._lock = threading.Lock()
         """Guards everything below. Held while a coroutine is handed over, so the event loop can not be released
         between a caller getting it and the coroutine arriving there."""
@@ -127,8 +126,9 @@ class ModuleEventLoop:
         with self._lock:
             if self._thread is threading.current_thread():
                 coroutine.close()
-                raise RuntimeError("The event loop of module '{0}' can not wait for a coroutine it has to run itself. "
-                                   "Please await the method instead of calling it synchronously.".format(self.name))
+                raise RuntimeError("The event loop of module {0} can not wait for a coroutine it has to run itself. "
+                                   "Please await the method instead of calling it synchronously."
+                                   .format(self.description))
             if self._loop is None:
                 self._open()
             self._users.add(module)
@@ -200,8 +200,8 @@ class ModuleEventLoop:
             # Whatever is left now, background tasks included, is cancelled.
             tasks = asyncio.all_tasks(loop)
             if tasks:
-                self.logger.debug("Cancelling {0} task(s) still running on the event loop of module '{1}'."
-                                  .format(len(tasks), self.name))
+                self.logger.debug("Cancelling {0} task(s) still running on the event loop of module {1}."
+                                  .format(len(tasks), self.description))
                 for task in tasks:
                     task.cancel()
                 self._complete(loop, asyncio.wait(tasks, timeout=config.STOP_TIMEOUT))
@@ -235,21 +235,8 @@ class ModuleEventLoop:
             # A task of the module cancelled all other tasks, the one running the awaitable included.
             pass
         except Exception as e:
-            self.logger.warning("Something went wrong while closing the event loop of module '{0}': {1}"
-                                .format(self.name, str(e)), exc_info=config.EXC_INFO)
-
-
-CARD_LISTENERS: list[Callable[["AbstractModule"], None]] = []
-"""
-Called with the module after every change of what its dashboard card shows (`card_content`), on the thread that made
-the change.
-
-How the dashboard learns that a card changed, rather than reading every card over and over. A listener has to return
-at once - it runs inside the module's own processing - and one that raises is logged and skipped.
-"""
-
-CARD_FIELDS: tuple[str, ...] = ("dashboard", "name", "description", "width", "height", "show_event", "start_priority")
-"""The parameters of a module's configuration that `show_card` puts on its card, each one the configuration has."""
+            self.logger.warning("Something went wrong while closing the event loop of module {0}: {1}"
+                                .format(self.description, str(e)), exc_info=config.EXC_INFO)
 
 
 class AbstractModule(ABC):
@@ -260,13 +247,10 @@ class AbstractModule(ABC):
     """
     card: str | None = None
     """
-    The type of dashboard card the module shows (`"bar"`, `"image"`, ...), or None for a module without one. A module
-    declaring it has a card on its dashboard from the moment it is created, and shows something on it with
-    `show_card`.
+    The type of the module's own dashboard card (`"bar"`, `"image"`, ...), or None for a module without one. A module
+    declaring it has the card on its dashboard from the moment it is created, and shows something on it with
+    `show_card`. Cards it only needs while it runs are added with `add_card`.
     """
-    _card_content: Any = None
-    card_version: int = 0
-    """How often `card_content` changed. A new value means a new picture for the dashboard card of the module."""
     _warned_no_card: bool = False
     inbox: Optional[Inbox] = None
     """
@@ -344,6 +328,14 @@ class AbstractModule(ABC):
         """The logger of the instantiated child class."""
         self.configuration = configuration
         """The configuration of the module."""
+        self.cards: dict[str, Card] = {}
+        """The dashboard cards of the module by their id: its own one, if it declares one, and those it added."""
+        if self.card is not None:
+            self.cards[configuration.id] = Card(configuration.id, self.card, configuration)
+            if self.card not in CARD_TYPES:
+                # Not refused: a module newer than this Core still does its work.
+                self.logger.warning("Module {0} declares a card of the type '{1}', which the dashboard of this "
+                                    "version can not draw.".format(describe_configuration(configuration), self.card))
         for package in self.third_party_requirements:
             satisfied, message = utils.plugin_interface.requirement_is_installed(package)
             if not satisfied:
@@ -366,60 +358,70 @@ class AbstractModule(ABC):
         Prevents stalling every single data object for a module which never reports readiness."""
         self._missing_links: set[str] = set()
         """The linked modules _call_links did not find in the pipeline, so each is reported once until it is back."""
-        self._event_loop: ModuleEventLoop = ModuleEventLoop(name=configuration.id, logger=self.logger)
+        self._event_loop: ModuleEventLoop = ModuleEventLoop(name=configuration.id, logger=self.logger,
+                                                            description=describe_configuration(configuration))
         """The event loop the async methods of this module run on. Tag and variable modules use the one of their
         input module instead, see _get_event_loop."""
 
     @property
-    def card_content(self) -> Any:
+    def own_card(self) -> Optional[Card]:
         """
-        What the dashboard card of the module shows, if it has one: None while it shows nothing.
-
-        Set as a whole, by `show_card` and `clear_card`. Each change counts in `card_version` and is announced to
-        `CARD_LISTENERS`, which shows it on the dashboard at once; a change in place shows only with the dashboard's
-        next check of the card, up to a second later (see `dashboard_cards.py` of the interface).
+        The card the class of the module declares (`card`). None if it declares none.
         """
-        return self._card_content
+        return self.cards.get(self.configuration.id)
 
-    @card_content.setter
-    def card_content(self, value: Any):
-        self._card_content = value
-        self.card_version += 1
-        for listener in list(CARD_LISTENERS):
-            try:
-                listener(self)
-            except Exception as e:
-                self.logger.warning("A listener of the card of module '{0}' failed: {1}"
-                                    .format(self.configuration.id, str(e)), exc_info=config.EXC_INFO)
+    @property
+    def card_content(self) -> Optional[dict[str, Any]]:
+        """
+        What the module's own card shows (see `Card.content`). None while it shows nothing, and without one.
+        """
+        return self.own_card.content if self.own_card is not None else None
 
     def show_card(self, **fields):
         """
-        Show something on the dashboard card of the module.
+        Show something on the module's own card (see `Card.show`).
 
-        The card gets the id of the module, the type it declares in `card`, and each of `CARD_FIELDS` its configuration
-        has, then the fields given here. A field given here wins over one of the configuration, except `id` and `type`,
-        which the dashboard goes by.
-
-        :param fields: What the card of this type shows.
+        :param fields: What a card of its type shows.
         """
-        if self.card is None and not self._warned_no_card:
+        if self.own_card is not None:
+            self.own_card.show(**fields)
+        elif not self._warned_no_card:
             self._warned_no_card = True
-            self.logger.warning("Module '{0}' declares no card, so its card is not shown."
-                                .format(self.configuration.id))
-        content = {"id": self.configuration.id, "type": self.card}
-        for name in CARD_FIELDS:
-            if hasattr(self.configuration, name):
-                content[name] = getattr(self.configuration, name)
-        content.update({key: value for key, value in fields.items() if key not in ("id", "type")})
-        self.card_content = content
+            self.logger.warning("Module {0} declares no card, so its card is not shown."
+                                .format(describe_configuration(self.configuration)))
 
     def clear_card(self):
         """
-        Take back what the dashboard card of the module shows, e.g. when the module starts anew: `card_content` is None
-        until the next `show_card`. The dashboard does not blank a card for it: a card shown already keeps its last
-        picture until then.
+        Take back what the module's own card shows, e.g. when the module starts anew (see `Card.clear`).
         """
-        self.card_content = None
+        if self.own_card is not None:
+            self.own_card.clear()
+
+    def add_card(self, key: str, type: str, **settings) -> Card:
+        """
+        Add a card to a dashboard while the module runs, e.g. one per result of a training:
+
+            self.add_card("loss", type="xy_list", dashboard="Training", name="Loss").show(y_keys=["loss"], data=...)
+
+        The card belongs to the module: it goes when the module does, and is no part of the configuration. So the
+        user can not move it - the dashboard places it by its `start_priority` - and it only shows something: what a
+        user enters is sent to a module, which only its own card stands for.
+
+        :param key: What the card is called within the module. Adding a card under the same key again replaces it, so
+            a module repeating its work does not pile up cards.
+        :param type: The type of the card, as `card` declares it for the module's own one: one of `CARD_TYPES` which
+            takes no input.
+        :param settings: What the card is called and where it goes, see `CardSettings`.
+        :returns: The card, which shows nothing yet (see `Card.show`).
+        :raises ValidationError: If the type or a setting is not valid. No card is added then.
+        """
+        check_added_type(type)
+        card = Card(f"{self.configuration.id}-{key}", type, CardSettings(**settings))
+        self.cards[card.id] = card
+        if self.pipeline is not None:
+            # The dashboards are laid out anew.
+            self.pipeline.changes.changed()
+        return card
 
     @classmethod
     def import_third_party_requirements(cls) -> bool:
@@ -618,8 +620,8 @@ class AbstractModule(ABC):
         self.inbox.wake()
         dropped = len(self.inbox.clear())
         if dropped:
-            self.logger.warning("Module '{0}' was stopped before it worked off its inbox. Dropping {1} data object(s)."
-                                .format(self.configuration.id, dropped))
+            self.logger.warning("Module {0} was stopped before it worked off its inbox. Dropping {1} data object(s)."
+                                .format(describe_configuration(self.configuration), dropped))
             metrics = metrics_registry.get(self.configuration.id)
             if metrics is not None:
                 metrics.record_drop(dropped)
@@ -662,8 +664,8 @@ class AbstractModule(ABC):
             # object such a module keeps passing on.
             if not self._reported_orphan:
                 self._reported_orphan = True
-                self.logger.error(f"Could not find module '{self.configuration.id}' in its pipeline. "
-                                  f"The data it passes on is dropped.")
+                self.logger.error(f"Could not find module {describe_configuration(self.configuration)} in its "
+                                  f"pipeline. The data it passes on is dropped.")
             return
         if registered is not self:
             # The module id is registered again, but with a newer instance than this one.
@@ -688,7 +690,8 @@ class AbstractModule(ABC):
             if linked is None:
                 if module_id not in self._missing_links:
                     self._missing_links.add(module_id)
-                    self.logger.error(f"Could not find linked module '{module_id}' in the pipeline.")
+                    self.logger.error(f"Could not find linked module {describe_module(module_id, self.pipeline)} in "
+                                      f"the pipeline.")
                 continue
             self._missing_links.discard(module_id)
             if not linked.active:
@@ -905,7 +908,8 @@ class AbstractReceivingModule(AbstractModule):
         """The data object the module processes. Used for replacing dynamic variables with local data."""
         self.inbox: Inbox = Inbox(latest_only=bool(getattr(configuration, "latest_data_only", False)))
         """The data objects waiting for the module."""
-        self._queue_monitor = QueueMonitor(logger=self.logger, name=f"module '{configuration.id}'",
+        self._queue_monitor = QueueMonitor(logger=self.logger,
+                                           name=f"module {describe_configuration(configuration)}",
                                            hint=self.inbox_hint)
         """Logs how full the inbox is, once per change instead of once per sending thread."""
         self._consumers_lock = threading.Lock()
@@ -947,8 +951,8 @@ class AbstractReceivingModule(AbstractModule):
                 return
         except Exception as e:
             self._metrics.record_error()
-            self.logger.error("Something went wrong while executing {0} {1} ({2}): {3}"
-                              .format(self.kind, self.configuration.module_name, self.configuration.id, str(e)),
+            self.logger.error("Something went wrong while executing {0} {1}: {2}"
+                              .format(self.kind, describe_configuration(self.configuration), str(e)),
                               exc_info=config.EXC_INFO)
             return
 
@@ -1129,8 +1133,8 @@ class AbstractReceivingModule(AbstractModule):
                 self._call_links(result)
         except Exception as e:
             self._metrics.record_error()
-            self.logger.error("Something went wrong while executing {0} {1} ({2}): {3}"
-                              .format(self.kind, self.configuration.module_name, self.configuration.id, str(e)),
+            self.logger.error("Something went wrong while executing {0} {1}: {2}"
+                              .format(self.kind, describe_configuration(self.configuration), str(e)),
                               exc_info=config.EXC_INFO)
         finally:
             current_module.reset(module_token)

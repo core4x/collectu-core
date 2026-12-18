@@ -147,7 +147,7 @@ class TestCallLinks(GlobalStateTestCase):
                 source._call_links(_data(value))
 
         self.assertEqual(len(logs.output), 1)
-        self.assertIn("Could not find module 'source' in its pipeline.", logs.output[0])
+        self.assertIn("Could not find module 'source' (inputs.test.source_1.variable) in its pipeline.", logs.output[0])
 
     def test_a_module_replaced_by_a_newer_instance_forwards_nothing(self):
         target = self._target()

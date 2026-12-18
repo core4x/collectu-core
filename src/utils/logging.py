@@ -6,7 +6,7 @@ import sys
 import logging
 from logging.handlers import TimedRotatingFileHandler
 import socket
-from typing import Optional
+from typing import Any, Optional
 
 # Internal imports.
 import config
@@ -15,6 +15,44 @@ import models
 
 _last_log_of: dict[str, models.Data] = {}
 """The last stored log of each module, with its id as key (see `last_log_of`)."""
+
+
+def describe_configuration(configuration) -> str:
+    """
+    Names a module in log messages: its id, followed by its module name and the name the user gave it, if any.
+    E.g. "'mu4ckw9ykcfmkdksdg' (inputs.general.user_input_1)" or "'mu4ckw9ykcfmkdksdg' (inputs.general.user_input_1,
+    'Line 1')".
+
+    The id alone tells the user little, but it is what other modules refer to. Never raises, since it is used while
+    logging errors.
+
+    :param configuration: The configuration of the module, or the dict it is made from.
+    :returns: The description of the module.
+    """
+    if isinstance(configuration, dict):
+        module_id, module_name, name = (configuration.get(key) for key in ("id", "module_name", "name"))
+    else:
+        module_id, module_name, name = (getattr(configuration, key, None) for key in ("id", "module_name", "name"))
+    details = [str(module_name)] if module_name else []
+    if name:
+        details.append(f"'{name}'")
+    return f"'{module_id}' ({', '.join(details)})" if details else f"'{module_id}'"
+
+
+def describe_errors(errors: dict[str, list[str]], configuration: Any) -> str:
+    """
+    The errors of a refused configuration for a log message: one line per module, which names it as
+    `describe_configuration` does.
+
+    :param errors: The error messages with the module id (if it exists, otherwise '-') as key.
+    :param configuration: The refused configuration as it was given, normally a list of dicts.
+    :returns: The lines.
+    """
+    entries = {str(entry.get("id")): entry for entry in configuration if isinstance(entry, dict)} \
+        if isinstance(configuration, list) else {}
+    return "\n".join("{0}: {1}".format(describe_configuration(entries[str(module_id)])
+                                       if str(module_id) in entries else module_id, messages)
+                     for module_id, messages in errors.items())
 
 
 class TracebackInfoFilter(logging.Filter):
