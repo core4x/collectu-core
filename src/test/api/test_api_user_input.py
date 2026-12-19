@@ -128,6 +128,20 @@ class TestInputMasks(GlobalStateTestCase):
         self.assertEqual({"dashboard_column": 6, "dashboard_row": None},
                          {key: masks["temperature"][key] for key in ("dashboard_column", "dashboard_row")})
 
+    def test_a_mask_keeps_its_place_and_width_in_half_columns(self):
+        """
+        The modules declare both as float: without the column, the dashboard would take the mask for one that can not
+        be placed.
+        """
+        for column, width in ((0.0, 3.0), (1.5, 4.5)):
+            with self.subTest(column=column, width=width):
+                self.put("half", _user_input([_field("note", "")], name="Half", dashboard="Plant", width=width,
+                                             height=0, dashboard_column=column, dashboard_row=2, start_priority=0,
+                                             active=True))
+                self.assertEqual({"dashboard_column": column, "dashboard_row": 2, "width": width},
+                                 {key: self._masks()["half"].get(key)
+                                  for key in ("dashboard_column", "dashboard_row", "width")})
+
     def test_odd_values_do_not_fail_the_masks(self):
         """
         A value JSON cannot hold is served as its str(); a width of the wrong type is left out.
