@@ -20,7 +20,7 @@ try:
     if not os.path.isfile(os.path.join(SRC, "interface", "api_v1", "routers", "auth.py")):
         raise ImportError("The interface submodule is not checked out.")
     import requests
-    from fastapi import FastAPI, HTTPException
+    from fastapi import FastAPI, HTTPException, Request
     from fastapi.openapi.utils import get_openapi
     from fastapi.routing import APIRoute, iter_route_contexts
     from fastapi.testclient import TestClient
@@ -640,12 +640,22 @@ class TestHubProxy(unittest.TestCase):
         self.forward = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _proxy(self, caller, method: str, path: str):
-        request = mock.Mock(method=method, client=mock.Mock(host="10.0.0.1"), query_params={})
-        return hub_proxy.proxy_request(path=path, request=request, body=b"", identity=caller)
+    def _proxy(self, caller, method: str, path: str, query: str = "", body: bytes = b"", **headers: str):
+        request = Request({"type": "http", "method": method, "path": f"/api/v1/hub_proxy/{path}",
+                           "query_string": query.encode(), "client": ("10.0.0.1", 50000),
+                           "headers": [(name.replace("_", "-").encode(), value.encode())
+                                       for name, value in {"host": "press-3:8181", **headers}.items()]})
+        return hub_proxy.proxy_request(path=path, request=request, body=body, identity=caller)
 
     def _sent_with(self) -> str:
         return self.forward.call_args.kwargs["headers"]["Authorization"]
+
+    def _asked_for(self) -> str:
+        """
+        :returns: The url the request to the hub goes to, as `requests` sends it.
+        """
+        sent = self.forward.call_args.kwargs
+        return requests.Request(sent["method"], sent["url"], params=sent["params"]).prepare().url
 
     def test_a_caller_with_a_hub_account_acts_with_its_own_token(self):
         """
@@ -686,6 +696,45 @@ class TestHubProxy(unittest.TestCase):
         """
         self._proxy(identity("mqtt:subscribe"), "GET", "mqtt/subscribe/plant/line 1/#")
         self.assertTrue(self.forward.call_args.kwargs["url"].endswith("/mqtt/subscribe/plant/line%201/%23"))
+
+    def test_a_parameter_given_several_times_arrives_as_often(self):
+        """
+        As a list of them is sent, such as the scopes of a request to the assistant.
+        """
+        self._proxy(identity("module:read"), "GET", "module/search", query="keys=a&keys=b%26c&keys=d&empty=")
+        self.assertTrue(self._asked_for().endswith("/module/search?keys=a&keys=b%26c&keys=d&empty="))
+
+    def test_a_file_arrives_as_the_upload_it_is(self):
+        """
+        Its content type names the boundary between the parts, without which the hub can not read them.
+        """
+        upload = "multipart/form-data; boundary=x1"
+        self._proxy(identity("module:create"), "POST", "aas/upload", body=b"--x1--", content_type=upload)
+        self.assertEqual(self.forward.call_args.kwargs["headers"]["Content-Type"], upload)
+        self.assertEqual(self.forward.call_args.kwargs["data"], b"--x1--")
+
+    def test_a_body_of_no_stated_type_is_json(self):
+        self._proxy(identity("task:create"), "POST", "task", body=b"{}")
+        self.assertEqual(self.forward.call_args.kwargs["headers"]["Content-Type"], "application/json")
+
+    def test_a_page_of_another_origin_sends_no_body_as_the_user(self):
+        """
+        A browser asks this app before such a page sends JSON, but not before it sends a form, plain text or a body of
+        no stated type - with the cookie of the user, if the page is served by the same machine.
+        """
+        for stated in ({"content_type": "multipart/form-data; boundary=x1"}, {"content_type": "text/plain"},
+                       {"content_type": "application/x-www-form-urlencoded"}, {}):
+            with self.subTest(stated=stated):
+                with self.assertRaises(HTTPException) as refused:
+                    self._proxy(identity("module:create"), "POST", "aas/upload", body=b"--x1--",
+                                origin="http://press-3:9000", **stated)
+                self.assertEqual(refused.exception.status_code, 403)
+        self.forward.assert_not_called()
+
+    def test_a_page_of_this_app_sends_a_file(self):
+        self._proxy(identity("module:create"), "POST", "aas/upload", body=b"--x1--",
+                    content_type="multipart/form-data; boundary=x1", origin="http://press-3:8181")
+        self.forward.assert_called_once()
 
     def test_a_hub_that_can_not_be_reached_is_a_503_not_a_crash(self):
         """
