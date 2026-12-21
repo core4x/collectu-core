@@ -866,8 +866,8 @@ class AbstractModule(ABC):
             if not converted_data_types:
                 return _literal(processed_input_string)
 
-            # Try to convert to the given data types, in their order. A text asked for as a text stays as it is: read
-            # as a literal first, the part number '12E5' became '1200000.0', and '0x1F' became '31'.
+            # Try to convert to the given data types, in their order. A text asked for as a text stays as it is, e.g.
+            # the part number '12E5', which is a number if read as a literal.
             for defined_data_type in converted_data_types:
                 value = processed_input_string
                 if defined_data_type is not str and isinstance(value, str):

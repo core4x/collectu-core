@@ -119,8 +119,7 @@ class TestDefaults(unittest.TestCase):
 
     def test_each_module_gets_an_id_of_its_own(self):
         """
-        The default id was drawn once, as the models were imported, so all modules without an id shared it and the
-        configuration reported their ids as not unique.
+        The default id is drawn for each module, not once as the models are imported.
         """
         first, second = (models.Module(module_name="inputs.test.client_1") for _ in range(2))
         self.assertNotEqual(first.id, second.id)
@@ -171,8 +170,7 @@ class TestValidation(unittest.TestCase):
 
     def test_a_missing_required_text_is_reported(self):
         """
-        Read as its type, a missing text became 'None', which passed the validation, and the module started with the
-        host 'None'.
+        Not read as its type, which would make it the text 'None'.
         """
         @dataclass
         class Required(models.InputModule):
@@ -220,8 +218,7 @@ class TestReadingParameters(unittest.TestCase):
 
     def test_an_inherited_text_parameter_stays_a_text(self):
         """
-        They were converted by what their text looked like when read: the name '2024' became the number 2024, and the
-        id '123' the number 123, which no link found.
+        Also one which looks like a number: the links find a module by its id as a text.
         """
         module = _module(id="123", name="2024", description="[1, 2]", panel="1e3")
         self.assertEqual((module.id, module.name, module.description, module.panel), ("123", "2024", "[1, 2]", "1e3"))
@@ -277,7 +274,7 @@ class TestEnvironmentVariables(unittest.TestCase):
 
     def test_a_boolean_takes_what_the_variable_says(self):
         """
-        bool() made 'false' and '0' True, so a module could not be switched off with an environment variable.
+        Not what bool() makes of it, which is True for every text but an empty one.
         """
         for text, expected in (("false", False), ("0", False), ("true", True), ("1", True)):
             with self.subTest(text=text):

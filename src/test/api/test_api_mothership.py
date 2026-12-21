@@ -77,9 +77,9 @@ class TestReport(MothershipApiTestCase):
         self.assertEqual({"additionalProperties": True, "type": "object"},
                          schemas["ReportCreate"]["properties"]["latest_logs"]["items"])
 
-    def test_a_report_answers_what_it_did_before(self):
+    def test_a_report_answers_what_was_stored(self):
         """
-        Key for key what was stored, as Report(**stored.__dict__) served it.
+        Key for key.
         """
         served = self.report()
         stored = to_jsonable_python(vars(data_layer.mothership_data["peer-1"]))

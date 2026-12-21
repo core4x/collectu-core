@@ -75,10 +75,10 @@ def _raise_for_status(response: requests.Response):
     """
     Raise for an error response as response.raise_for_status does - with what the mothership said about it.
 
-    requests names the status and the url, and the reason stayed in the body: the hub refuses the report of an app id
-    registered to another account with a 409 that says what to do about it, and the log said "409 Client Error:
-    Conflict". Only a detail that is a string is added, which is a message written for a person - the list of a
-    validation error echoes the request, which here is the whole report.
+    requests names the status and the url only, while the body holds the reason: the hub refuses the report of an app id
+    registered to another account with a 409 that says what to do about it. Only a detail that is a string is added,
+    which is a message written for a person - the list of a validation error echoes the request, which here is the whole
+    report.
 
     :param response: The response.
     :raises requests.HTTPError: If the response is an error.
@@ -469,10 +469,7 @@ def process_tasks(pipeline: "Pipeline", task: dict[str, str | list]):
     :param task: The task to process.
     """
     command = task.get("command", None)
-    # Caution: an app that grants no command runs none. A guard written inline as
-    # `if command not in [...] if ALLOWED_COMMANDS else []` is a conditional expression, not a
-    # filtered comprehension: with ALLOWED_COMMANDS unset it evaluates to `[]` - falsy - so the
-    # guard falls through and every remote command runs.
+    # Caution: an app that grants no command runs none.
     if command not in _allowed_commands():
         logger.error("Received not permitted task with command: '{0}'. "
                      "Add it to 'allowed_commands' in your {1} to permit it."
@@ -511,10 +508,8 @@ def _sleep_remaining(cycle_start: float, interval: int):
     """
     Sleep for whatever is left of the interval since the cycle started.
 
-    Paced with time.monotonic() rather than datetime.now(): wall time can jump backwards
-    (an NTP correction, or DST on a naive local clock), and timedelta.seconds turns such a
-    negative difference into ~86399. That is never below the interval, so the sleep was
-    skipped and the loop span at full request rate until the clock caught up.
+    Paced with time.monotonic() rather than datetime.now(): wall time can jump, e.g. with an
+    NTP correction or DST on a naive local clock.
 
     :param cycle_start: The monotonic timestamp taken at the start of the cycle.
     :param interval: The desired number of seconds between two cycle starts.

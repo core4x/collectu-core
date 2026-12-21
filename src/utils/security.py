@@ -91,8 +91,8 @@ def get_public_key(kid: str) -> Optional[PublicKeyType]:
     Return the public key of the hub matching the given kid, from its key set.
 
     Keys are cached by kid. A signing key is long-lived, while this is called once per task
-    received from the hub - so without the cache every task cost an extra round trip, on the
-    thread that is supposed to be polling for the next one.
+    received from the hub - so without the cache every task would cost an extra round trip, on
+    the thread that is supposed to be polling for the next one.
 
     Not for ever, though: a key is read again after config.HUB_JWKS_CACHE_SECONDS, so a key the hub removed from its
     key set - because it leaked, the one case removing it is for - stops verifying tasks here. Read again and not
@@ -359,8 +359,7 @@ def verify_task_signature(task: dict) -> bool:
         logger.error("Task signature is invalid for task '{0}'.".format(task.get("id", "-")))
         return False
     except Exception as e:
-        # Rejecting is right, but staying silent about why is not: an unreachable jwks endpoint
-        # and a forged signature both ended up here, and both looked like nothing at all.
+        # Say why: an unreachable jwks endpoint is no forged signature.
         logger.error("Could not verify the signature of task '{0}': {1}"
                      .format(task.get("id", "-"), str(e)), exc_info=config.EXC_INFO)
         return False

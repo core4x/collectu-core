@@ -330,7 +330,7 @@ class TestReportingToTheHub(_MothershipTestCase):
     def test_why_the_hub_refused_a_report_is_logged(self):
         """
         The hub refuses the report of an app id registered to another account, and says what to do about it - which
-        requests leaves out of its error, so the log said no more than "409 Client Error: Conflict".
+        requests leaves out of its error.
         """
         detail = "This app id is registered to another account. Delete the app there."
         # Logging in, and the report that is refused.

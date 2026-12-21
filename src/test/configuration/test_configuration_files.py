@@ -143,7 +143,7 @@ class TestValidateConfiguration(AppTestCase):
     def test_an_emoji_in_json_is_read_as_one_character(self):
         """
         json.dumps escapes an emoji as a surrogate pair, which PyYAML decodes into two lone surrogates - a string the
-        api can not encode as utf-8, so the editor showed no configuration at all.
+        api can not encode as utf-8.
         """
         _, configuration_dict, errors = self._validate([dict(PIPELINE[0], measurement="\U0001F7E2 ok"), PIPELINE[1]])
         self.assertEqual(errors, {})
@@ -152,7 +152,7 @@ class TestValidateConfiguration(AppTestCase):
 
     def test_lone_surrogates_in_a_yaml_file_are_joined(self):
         """
-        A file saved before the above was fixed holds the halves as escapes, "\\uD83D\\uDFE2", and loads repaired.
+        A file may hold the halves as escapes, "\\uD83D\\uDFE2".
         """
         content = ("- id: source\n"
                    "  module_name: inputs.test.source_1.variable\n"
@@ -559,8 +559,8 @@ class TestConfigurationLibrary(AppTestCase):
 
     def test_closing_writes_what_is_still_queued(self):
         """
-        The worker is a daemon thread, which ends with the app: what it had not written yet when the app stopped - the
-        autosave of a configuration started just before - was lost.
+        The worker is a daemon thread, which ends with the app: what it has not written yet, e.g. the autosave of a
+        configuration started just before, would be lost.
         """
         library = self.pipeline.library
         library.start()

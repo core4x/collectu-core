@@ -31,11 +31,8 @@ APP_ID_PATH: str = os.path.join("..", "data", "app_id")
 """
 Where the app id is kept: in the data directory, and nowhere else - the environment variable APP_ID names one instead.
 
-It used to be written into the settings file, which is part of the checkout, and in a container that is the image. An
-app id generated on the first start was written into a file the next container did not have: recreated - for an
-update, or with `docker compose down` and `up` - the app came back with a new id, registered at the hub a second time,
-and left the first one behind as a record that never reports again. The data directory is what a container keeps (the
-volume the compose file of the readme mounts).
+Not in the settings file: that is part of the image of a container, while the data directory is what a container keeps
+(the volume the compose file of the readme mounts). An app which loses its id registers at the hub a second time.
 """
 
 
@@ -100,8 +97,7 @@ def _normalize_package_name(name: str) -> str:
     Normalize a distribution name for comparison, following PEP 503.
 
     'ruamel.yaml', 'ruamel-yaml' and 'Ruamel_YAML' all name the same distribution, but
-    requirements.txt and the installed metadata do not have to spell it the same way. Compared
-    verbatim, the difference read as a missing package and triggered a needless reinstall.
+    requirements.txt and the installed metadata do not have to spell it the same way.
 
     :param name: The distribution name as written.
     :returns: The normalized name.

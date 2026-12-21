@@ -333,8 +333,7 @@ class TestGitAccessToken(_RepositoryTestCase):
     def test_a_path_with_spaces_reaches_ssh_as_one_file(self):
         """
         UserKnownHostsFile takes a list of files separated by spaces. Quoted for the shell alone, the known hosts of an
-        installation in 'Collectu GitHub' reached ssh as two files that do not exist, and with strict checking no host
-        was known at all: "No ED25519 host key is known for github.com".
+        installation in 'Collectu GitHub' would reach ssh as two files that do not exist.
         """
         _write(os.path.join(self.installation, "git_access_token.txt"), "-----BEGIN OPENSSH PRIVATE KEY-----\n")
         known_hosts = os.path.join(self.base, "Collectu GitHub", "security", "github_known_hosts")
@@ -739,8 +738,7 @@ class TestBlockedPort22(_RepositoryTestCase):
     to the clone inside the submodule, not a stand-in for it.
 
     Urls rather than paths, as `git@github.com:` is one. Git refuses a local path that does not exist before it
-    rewrites anything - so with plain paths the tests passed on Windows, whose paths carry a colon and so read as urls,
-    and failed on Linux.
+    rewrites anything.
     """
 
     def prepare_upstream(self):
@@ -846,7 +844,7 @@ class TestRestartApplication(unittest.TestCase):
     def test_on_windows_an_argument_with_a_space_is_quoted(self):
         """
         os.execv joins the arguments to one command line there, as they are. An interpreter below a folder with a
-        space in its name was split in two, and the new process ended looking for the second half as its script.
+        space in its name would be split in two.
         """
         executable = "C:\\Program Files\\Collectu\\venv\\Scripts\\python.exe"
         execv, _ = self.restart("win32", executable, ["main.py", "-c", "my configuration.yml"])

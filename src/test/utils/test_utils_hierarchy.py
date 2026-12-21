@@ -34,11 +34,9 @@ class TestHierarchyPath(HierarchyTestCase):
     Assembling the ISA-95 path an app publishes under.
     """
 
-    def test_an_app_that_knows_nothing_about_the_hierarchy_keeps_the_path_it_always_had(self):
+    def test_an_app_that_knows_nothing_about_the_hierarchy_has_a_path_of_two_levels(self):
         """
-        The whole reason empty levels are omitted rather than filled with a placeholder:
-        this is the topic every existing deployment is already publishing to, and adding
-        the hierarchy was not allowed to move it.
+        Empty levels are omitted rather than filled with a placeholder.
         """
         os.environ["HUB_USERNAME"] = "acme"
         os.environ["APP_DESCRIPTION"] = "ap-xrf02"
@@ -126,9 +124,9 @@ class TestRefresh(HierarchyTestCase):
 
     def test_the_variable_is_removed_rather_than_emptied_when_there_is_no_path(self):
         """
-        `${env.HIERARCHY_PATH}` then fails with "could not find key", which is the same thing
-        `${env.HUB_USERNAME}` has always done on an app that is not signed in - rather than
-        resolving to a topic that starts with a slash and is silently rejected by the broker.
+        `${env.HIERARCHY_PATH}` then fails with "could not find key", as `${env.HUB_USERNAME}`
+        does on an app that is not signed in - rather than resolving to a topic that starts
+        with a slash and is silently rejected by the broker.
         """
         os.environ["HIERARCHY_PATH"] = "stale/value"
         os.environ["APP_DESCRIPTION"] = "ap-xrf02"

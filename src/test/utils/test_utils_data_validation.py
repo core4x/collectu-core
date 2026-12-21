@@ -242,7 +242,7 @@ class TestRequirementsAreNoCode(unittest.TestCase):
     """
 
     def test_a_value_is_compared_and_never_run(self):
-        # Each of them turned the comparison into something else once it was part of the evaluated expression.
+        # Each of them would turn the comparison into something else as a part of an evaluated expression.
         payloads = ["init' or 'x",
                     "x') or __import__('os').getpid() or ('",
                     '") or __import__("os").getpid() or ("',

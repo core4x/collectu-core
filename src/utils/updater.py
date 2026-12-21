@@ -6,7 +6,7 @@ An update installs the newest release whose tag is signed by a key the installed
 (utils/signed_releases.py) - not whatever the branch points to. A task signature only says that the hub asked for an
 update, and the connection to GitHub only says that GitHub answered: whoever could push to the repository, or answer
 in GitHub's place, would otherwise be running code on every Core that updates. config.VERIFY_UPDATE_SIGNATURE switches
-this off for development, and the updater then follows the branch of the checkout as it used to.
+this off for development, and the updater then follows the branch of the checkout.
 """
 import os
 import shlex
@@ -40,8 +40,7 @@ def restart_arguments() -> list[str]:
     On Windows each of them is quoted where it needs to be. A Windows process is not handed a list of
     arguments but one command line, which os.execv builds by joining the arguments with spaces - as they
     are, without quoting them. An interpreter below 'C:\\Program Files' or any other folder with a space in
-    its name was split in two that way: the new process took the second half for the script to run, did not
-    find it and ended, and the application was gone after every update instead of restarted.
+    its name would be split in two that way, and the application would not start again.
 
     :returns: The arguments for os.execv.
     """
@@ -67,8 +66,7 @@ def trust_repository():
     Git refuses a repository whose folder belongs to somebody else ("detected dubious ownership"): one found by
     accident, in a folder another user can write to, could carry a configuration or hooks that run commands as
     whoever calls git there. An installation shared by several Windows users is exactly that - it belongs to the
-    one who installed it, or to the Administrators group -, so for everybody else the version was unknown and every
-    update check failed.
+    one who installed it, or to the Administrators group -, so git refuses it to everybody else.
 
     This repository is no accident, though. The app is executing the code in this folder already, so whoever can
     write to its .git can as well write to its Python files: trusting the one adds nothing to what running the
@@ -164,8 +162,8 @@ def check_git_access_token() -> bool:
         logger.error("The known hosts of GitHub ({0}) are missing, so the interface submodule cannot be updated."
                      .format(known_hosts))
     # Git runs this in a shell, so every value is quoted for one. The known hosts are quoted once more, for ssh itself:
-    # UserKnownHostsFile takes a list of files separated by spaces, so an installation in 'Collectu GitHub' named two
-    # files that do not exist - and with strict checking, no host was known at all.
+    # UserKnownHostsFile takes a list of files separated by spaces, so the path of an installation in 'Collectu GitHub'
+    # would name two files that do not exist.
     os.environ['GIT_SSH_COMMAND'] = " ".join([
         "ssh",
         "-i", shlex.quote(str(token_file)),
@@ -435,8 +433,7 @@ def update_app() -> str:
 
         # 1. Stash ALL local changes (tracked + untracked).
         # Record whether this actually created a stash. On a clean tree 'stash push' stores
-        # nothing, and the unconditional 'stash pop' in step 4 then popped whatever the user
-        # had stashed by hand earlier - applying unrelated changes on top of the update.
+        # nothing, and the 'stash pop' in step 4 would pop what the user stashed by hand.
         stashes_before = len(repo.git.stash("list").splitlines())
         repo.git.stash("push", "-u", "-m", "auto-update")
         stash_created = len(repo.git.stash("list").splitlines()) > stashes_before

@@ -172,7 +172,7 @@ class TestLocalViewer(unittest.TestCase):
 
     def test_a_password_that_is_not_ascii_signs_in(self):
         """
-        It raised a TypeError in the comparison - a 500 instead of a sign-in.
+        A password may hold any character.
         """
         os.environ["LOCAL_VIEWER_PASSWORD"] = "Maschinenführer"
         self.assertEqual(self._sign_in("viewer", "Maschinenführer").status_code, 200)

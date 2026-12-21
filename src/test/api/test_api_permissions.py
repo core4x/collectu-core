@@ -594,8 +594,8 @@ class TestEnforcement(unittest.TestCase):
 
     def test_a_caller_with_the_permission_is_let_through(self):
         """
-        An operator may command the app, as it may from the hub - which it could not while every command took the
-        right to create, change and delete configurations.
+        An operator may command the app, as it may from the hub, without the right to create, change and delete
+        configurations.
         """
         self._as(identity(*VIEWER, "task:create"))
         with mock.patch("utils.updater.restart_application") as restart:

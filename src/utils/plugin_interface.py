@@ -43,9 +43,8 @@ MARKDOWN_EXTENSIONS = ["tables", "fenced_code", "sane_lists"]
 The markdown extensions applied when rendering a module docstring.
 
 Python-Markdown's core dialect is the original 2004 syntax, which has neither tables nor
-fenced code blocks - both are extensions. Without them a pipe table came out as a paragraph
-of pipes and a ``` fence as one inline `<code>` span, which is how the documentation of
-every module using either rendered.
+fenced code blocks - both are extensions. Without them a pipe table renders as a paragraph
+of pipes and a ``` fence as one inline `<code>` span.
 
 Kept in step with `utils.helpers.MARKDOWN_EXTENSIONS` in hub-api, which converts the same
 docstrings when a module is published.
@@ -55,9 +54,8 @@ MODULE_TYPES = ("inputs", "outputs", "processors")
 """
 The packages of a module folder that hold modules - the only files a module folder has imported.
 
-Everything else in it - tests, scripts, helpers - can never be registered, but used to be imported
-at every start all the same: the top-level code of a test then ran inside the app, and a test
-importing a package the app lacks logged a warning as if a module could not be imported.
+Everything else in it - tests, scripts, helpers - can never be registered, and importing it would run
+its top-level code inside the app.
 """
 
 
@@ -65,13 +63,8 @@ def module_docstring(module) -> str:
     """
     The docstring of the file a module class was defined in.
 
-    Returns an empty string where there is none. That is not what
-    `getattr(module, "__doc__", "")` did, which was a second bug here: `__doc__` always
-    *exists* on a module object and is `None` when the file carries no docstring, so the
-    default never applied. The `None` was handed to `markdown.markdown`, which calls
-    `.strip()` on it - so one custom module without a docstring raised AttributeError out
-    of `get_all_modules` and took the whole module list, and with it the editor's palette,
-    down with it.
+    `__doc__` always exists on a module object and is `None` when the file carries no docstring, so
+    the default of `getattr` alone does not cover that case - and markdown can not render `None`.
 
     :param module: The module class whose defining file should be read.
     :returns: The docstring, or an empty string.
@@ -185,8 +178,7 @@ def requirement_is_installed(package: str) -> tuple[bool, str]:
         # The package's .dist-info folder is there, but its METADATA file is missing or - the usual case -
         # may not be read by this user: importlib.metadata swallows the PermissionError and reports no
         # version. That is what a package looks like to every other Windows user once uv hard-linked it
-        # out of the cache of the user who installed it (see installer_commands). Parsing the None raised
-        # "Invalid version: None" out of the constructor of every module requiring the package.
+        # out of the cache of the user who installed it (see installer_commands).
         return False, ("Requirement '{0}' is installed, but its metadata can not be read. The installation is "
                        "damaged, or it belongs to another user and this one may not read it.".format(pkg_name))
 
@@ -215,9 +207,9 @@ def installer_commands(package: str) -> list[tuple[str, list[str]]]:
     hard-link them out of its cache, which is its default wherever both are on one volume. A hard
     link is the same file under a second name, and so it keeps the permissions of the cache - which
     lies in the profile of the user who ran the installation. On Windows no other user may read a
-    file in there: with an installation shared by several users, a package one of them installed
-    was unreadable for all the others, and they could neither import it nor replace it. A copy is
-    a new file, which inherits the permissions of the environment's folder, as with pip.
+    file in there, so with an installation shared by several users, the others could neither import
+    nor replace a package one of them installed. A copy is a new file, which inherits the
+    permissions of the environment's folder, as with pip.
 
     PACKAGE_INSTALLER=pip leaves uv out altogether (see config.PACKAGE_INSTALLER).
 
@@ -284,9 +276,8 @@ def install_plugin_requirement(package: str) -> int:
 
     The installers of :func:`installer_commands` are tried in turn, so a failing uv falls back to
     pip. Neither is given --force-reinstall. This only runs for a requirement that is missing or
-    at the wrong version, which a plain install handles, and the flag reinstalled the whole
-    dependency tree at the newest versions allowed - reinstalling requests==2.31.0 took urllib3
-    from 1.26.20 to 2.8.0 - which could move a package requirements.txt pins.
+    at the wrong version, which a plain install handles, while the flag reinstalls the whole
+    dependency tree at the newest versions allowed - which can move a package requirements.txt pins.
 
     :param package: The requirement string (e.g. "Flask==2.0.2", "requests>=2.0",
                     "Django>=3.0,<4.0").
@@ -384,8 +375,8 @@ def load_modules():
     """
     Load and register all available modules.
     """
-    # First: Load all modules from the general modules packages. Only those of MODULE_TYPES: walking the whole
-    # modules package also walked into the custom module folder, if it has an __init__.py, and imported its tests.
+    # First: Load all modules from the general modules packages. Only those of MODULE_TYPES: the whole modules
+    # package may hold the custom module folder as well, which is loaded below.
     for module_type in MODULE_TYPES:
         paths = [os.path.join(path, module_type) for path in modules.__path__
                  if os.path.isdir(os.path.join(path, module_type))]

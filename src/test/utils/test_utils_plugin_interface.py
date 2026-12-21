@@ -78,7 +78,7 @@ class TestUtilsPluginInterface(unittest.TestCase):
 
     def test_module_docstring_returns_empty_string_without_one(self):
         """
-        The crash case: no docstring must be "", never None.
+        No docstring must be "", never None.
         """
         cls = module_class("collectu_test_bare", None)
         result = utils.plugin_interface.module_docstring(cls)
@@ -432,8 +432,7 @@ class TestRequirementIsInstalled(unittest.TestCase):
     def test_a_requirement_whose_metadata_can_not_be_read_is_not_satisfied(self):
         """
         importlib.metadata gives None as the version of a package whose METADATA file this user may not read - a
-        package another Windows user installed by hard link. Parsing it raised "Invalid version: None", which no
-        caller expects of this function: it took the start of every module requiring the package down.
+        package another Windows user installed by hard link. No caller expects this function to raise.
         """
         with mock.patch.object(importlib.metadata, "version", return_value=None):
             for requirement in ("requests", "requests>=1.0"):

@@ -27,13 +27,9 @@ class TestSettingsFileEncoding(unittest.TestCase):
     """
     Reading the settings file as what it is rather than as whatever the machine prefers.
 
-    `open()` without an encoding uses the locale encoding. That is UTF-8 on the Linux hosts
-    and containers this runs on, and cp1252 on a Windows one - so this passes either way on
-    CI and only ever broke on a developer's machine, which is exactly why it is asserted
-    here rather than left to be noticed.
-
-    The symptom was a site called 'Goethestraße' arriving at the hub as 'GoethestraÃŸe',
-    under which name it was then shown in the fleet list and written back into the file.
+    `open()` without an encoding uses the locale encoding: UTF-8 on the Linux hosts and
+    containers this runs on, but cp1252 on a Windows one, which reads 'Goethestraße' as
+    'GoethestraÃŸe'.
     """
 
     NON_ASCII = {"site": "Goethestraße",

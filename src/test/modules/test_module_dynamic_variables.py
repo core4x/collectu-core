@@ -104,8 +104,7 @@ class TestDynamicVariables(GlobalStateTestCase):
 
     def test_a_text_asked_for_as_a_text_stays_as_it_is(self):
         """
-        Read as a Python literal first, the part number '12E5' became '1200000.0', '0x1F' became '31' and '1_000'
-        became '1000'.
+        Also a part number which is a number if read as a Python literal.
         """
         self.put("part", SimpleNamespace(last_data=models.Data(
             measurement="part", fields={"number": "12E5", "serial": "0x1F", "lot": "1_000"})))
