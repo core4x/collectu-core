@@ -505,23 +505,62 @@ def _install(repo, target: str) -> bool:
     return stashed
 
 
+def _interface_is_outdated(repo) -> bool:
+    """
+    Whether the interface submodule is another version than the one the installed version of the app names.
+
+    :param repo: The repository of the app.
+    :returns: False as well if the interface was never cloned.
+    """
+    return any(line.startswith("+") for line in repo.git.submodule("status").splitlines())
+
+
 def _update_interface(repo) -> str:
     """
-    Update the interface submodule to what the installed version of the app names, if it is used here.
+    Update the interface submodule to the version the installed version of the app names, if it was cloned.
 
     :param repo: The repository of the app.
     :returns: Why it could not be updated, or an empty string. It is what it was before then.
     """
-    if not check_git_access_token() or folder_exists_and_empty("./interface"):
-        logger.info("Updating app...")
+    if folder_exists_and_empty("./interface"):
         return ""
-    logger.info("Updating app and submodules...")
+    reason = ""
     try:
-        repo.git.submodule("sync", "--recursive")  # Update .git/config
-        _update_submodules(repo, "--init", "--recursive", "--force")
-        return ""
+        if check_git_access_token():
+            logger.info("Updating the interface...")
+            repo.git.submodule("sync", "--recursive")  # Update .git/config
+            _update_submodules(repo, "--init", "--recursive", "--force")
+        else:
+            reason = "There is no valid git access token."
+        if not _interface_is_outdated(repo):
+            return ""
     except Exception as e:
-        return "The interface could not be updated and stays as it was: {0}".format(str(e))
+        reason = str(e)
+    return "The interface could not be updated and stays as it was. {0}".format(reason).strip()
+
+
+def _update_outdated_interface() -> str:
+    """
+    Update the interface of an app which is up-to-date itself, and restart. An earlier update may not have been able
+    to, since it does not hold back the app.
+
+    :returns: What was done or could not be done, or an empty string if the interface is up-to-date.
+    """
+    try:
+        repo = _repository()
+        if not _interface_is_outdated(repo):
+            return ""
+    except Exception as e:
+        logger.error("Could not check the version of the interface: {0}".format(str(e)), exc_info=config.EXC_INFO)
+        return ""
+    problem = _update_interface(repo)
+    if problem:
+        logger.error(problem)
+        return problem
+    message = "The interface was updated."
+    logger.info(message)
+    restart_application()
+    return message
 
 
 def update_app() -> str:
@@ -529,7 +568,7 @@ def update_app() -> str:
     Installs the pending update and restarts. Local changes are put back on top of it, where they do not conflict.
 
     An update which can not be installed leaves the installation as it was. An interface which can not be updated does
-    not hold back the app.
+    not hold back the app. It is updated by the next call, even if there is no update of the app by then.
 
     :return: Status message.
     """
@@ -538,15 +577,17 @@ def update_app() -> str:
 
     update = _check_for_updates()
 
-    if update.target is None and update.refused:
-        # The newest of them is the one an operator asked for.
-        return f"Update refused: {update.refused[-1]}"
     if update.target is None:
-        message = f"{config.APP_NAME} is already up-to-date."
-        logger.info(message)
-        return message
+        if update.refused:
+            # The newest of them is the one an operator asked for.
+            message = f"Update refused: {update.refused[-1]}"
+        else:
+            message = f"{config.APP_NAME} is already up-to-date."
+            logger.info(message)
+        return f"{message} {_update_outdated_interface()}".strip()
 
     try:
+        logger.info("Updating app...")
         repo = _repository()
         stashed = _install(repo, update.target)
         problems = [_update_interface(repo), _put_back_local_changes(repo) if stashed else ""]

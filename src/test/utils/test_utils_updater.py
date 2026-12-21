@@ -868,7 +868,7 @@ class TestInterfaceSubmodule(_RepositoryTestCase):
             utils.updater.update_app()
 
         self.assertEqual(_read(os.path.join(self.installation, "src", "interface", "app.py")), "# Interface 2.\n")
-        self.assertIn("Updating app and submodules...", "\n".join(logs.output))
+        self.assertIn("Updating the interface...", "\n".join(logs.output))
         self.restart.assert_called_once_with()
 
     def test_the_app_is_updated_even_if_its_interface_can_not_be(self):
@@ -900,6 +900,87 @@ class TestInterfaceSubmodule(_RepositoryTestCase):
             else:
                 self.assertEqual(_read(interface), "# Interface 3.\n")
                 self.assertNotIn("could not", message)
+
+    def _outdated_interface(self) -> str:
+        """
+        An installation on the latest commit, which still has the interface of the one before.
+
+        :returns: The path of a file of the interface.
+        """
+        _git(self.installation, "submodule", "--quiet", "update", "--init")
+        _write(os.path.join(self.interface, "app.py"), "# Interface 2.\n")
+        self.commit(self.interface, "Second interface commit.")
+        _git(os.path.join(self.upstream, "src", "interface"), "pull", "--quiet", "origin", "main")
+        self.commit(self.upstream, "Updated the interface.")
+        _git(self.installation, "pull", "--quiet", "--no-recurse-submodules")
+        path = os.path.join(self.installation, "src", "interface", "app.py")
+        self.assertEqual(_read(path), "# Interface 1.\n")
+        return path
+
+    def test_an_outdated_interface_is_updated_though_the_app_is_up_to_date(self):
+        """
+        As after an update which could not update the interface.
+        """
+        path = self._outdated_interface()
+        self._token()
+
+        with self.assertLogs(utils.updater.logger, level="INFO"):
+            message = utils.updater.update_app()
+
+        self.assertEqual(_read(path), "# Interface 2.\n")
+        self.assertEqual(message, f"{config.APP_NAME} is already up-to-date. The interface was updated.")
+        self.restart.assert_called_once_with()
+
+    def test_nothing_restarts_if_the_app_and_its_interface_are_up_to_date(self):
+        _git(self.installation, "submodule", "--quiet", "update", "--init")
+        self._token()
+
+        with self.assertLogs(utils.updater.logger, level="INFO"):
+            message = utils.updater.update_app()
+
+        self.assertEqual(message, f"{config.APP_NAME} is already up-to-date.")
+        self.restart.assert_not_called()
+
+    def _assert_interface_not_updated(self, path: str):
+        with self.assertLogs(utils.updater.logger, level="ERROR") as logs:
+            message = utils.updater.update_app()
+
+        self.assertEqual(_read(path), "# Interface 1.\n")
+        self.assertTrue(message.startswith(f"{config.APP_NAME} is already up-to-date. The interface could not be "
+                                           f"updated"), message)
+        self.assertIn("The interface could not be updated", "\n".join(logs.output))
+        self.restart.assert_not_called()
+
+    def test_an_outdated_interface_which_can_not_be_reached_is_reported(self):
+        path = self._outdated_interface()
+        self._token()
+        os.rename(self.interface, self.interface + "_unreachable")
+        self._assert_interface_not_updated(path)
+
+    def test_an_outdated_interface_is_reported_without_a_token(self):
+        self._assert_interface_not_updated(self._outdated_interface())
+
+    def test_an_interface_git_does_not_update_does_not_restart_the_app(self):
+        """
+        Git answers that all went well. An app started with '--update' would restart for good.
+        """
+        path = self._outdated_interface()
+        self._token()
+        _git(self.installation, "config", "submodule.src/interface.update", "none")
+        self._assert_interface_not_updated(path)
+
+    def test_an_outdated_interface_is_updated_though_a_newer_release_is_refused(self):
+        path = self._outdated_interface()
+        self._token()
+        self.change_upstream()
+        _git(self.upstream, "tag", "--annotate", "v99.0.0", "--message", "Not signed.")
+
+        with self.assertLogs(utils.updater.logger, level="ERROR"):
+            message = utils.updater.update_app()
+
+        self.assertEqual(_read(path), "# Interface 2.\n")
+        self.assertTrue(message.startswith("Update refused: "), message)
+        self.assertEqual(_read(os.path.join(self.installation, "src", "main.py")), "# Version 1.\n")
 
 
 class TestBlockedPort22(_RepositoryTestCase):
