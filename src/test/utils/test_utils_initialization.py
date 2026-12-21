@@ -183,7 +183,7 @@ class TestSettingsFile(GlobalStateTestCase):
             file.write("[env]\n" + "".join(f"{key} = {value}\n" for key, value in values.items()))
 
     def _read_settings(self) -> dict[str, str]:
-        parser = configparser.ConfigParser()
+        parser = configparser.ConfigParser(interpolation=None)
         parser.read(os.path.join(self.root, config.SETTINGS_FILENAME), encoding="utf-8")
         return dict(parser.items("env"))
 
@@ -198,6 +198,31 @@ class TestSettingsFile(GlobalStateTestCase):
 
         self.assertEqual((os.environ["API_PORT"], os.environ["APP_DESCRIPTION"]), ("8181", "press-3"))
         self.assertEqual(data_layer.settings["API_PORT"], "8181")
+
+    def test_a_percent_sign_in_a_setting_is_a_percent_sign(self):
+        """
+        Most likely in a password. Taken for the start of a reference to another setting, as configparser does unless
+        told otherwise, it kept the app from reading any setting at all.
+        """
+        for password in ("50%off", "100%", "a%%b", "%(site)s"):
+            with self.subTest(password=password):
+                os.environ.pop("LOCAL_ADMIN_PASSWORD", None)
+                self._write_settings(local_admin_password=password, api_port="8181")
+
+                utils.initialization.load_and_process_settings_file()
+
+                self.assertEqual((os.environ["LOCAL_ADMIN_PASSWORD"], os.environ["API_PORT"]), (password, "8181"))
+                self.assertEqual(self._read_settings()["local_admin_password"], password)
+
+    def test_a_percent_sign_is_saved(self):
+        self._write_settings()
+        utils.initialization.load_and_process_settings_file()
+        data_layer.settings.update({"LOCAL_ADMIN_PASSWORD": "50%off", "SITE": "Bremen"})
+
+        utils.initialization.update_env_variables()
+
+        saved = self._read_settings()
+        self.assertEqual((saved["local_admin_password"], saved["site"]), ("50%off", "Bremen"))
 
     def test_an_environment_variable_wins_over_the_settings_file(self):
         """

@@ -204,16 +204,26 @@ def _write_settings_file(path: str, parser: ConfigParser):
     utils.files.write_text(path, content.getvalue())
 
 
+def _settings_parser() -> ConfigParser:
+    """
+    A parser of the settings file, which takes every value as it is written: a password may contain a '%', which would
+    start a reference to another setting otherwise, and '%off' would be an error.
+
+    :returns: The parser. A comment is a setting without a value, so it is kept when the settings are written back.
+    """
+    return ConfigParser(comment_prefixes='/', allow_no_value=True, interpolation=None)
+
+
 def _read_settings_file(path: str) -> ConfigParser:
     """
     Read the settings file.
 
     :param path: The path of the settings file.
-    :returns: The settings. A comment is a setting without a value, so it is kept when they are written back.
+    :returns: The settings.
     :raises FileNotFoundError: If the file does not exist.
     :raises configparser.Error: If the file is not a valid settings file.
     """
-    parser = ConfigParser(comment_prefixes='/', allow_no_value=True)
+    parser = _settings_parser()
     with open(path, encoding=config.ENCODING) as settings_file:
         parser.read_file(settings_file)
     return parser
@@ -234,7 +244,7 @@ def complete_settings_file(path: str) -> ConfigParser:
     try:
         parser = _read_settings_file(path)
     except FileNotFoundError:
-        parser = ConfigParser(comment_prefixes='/', allow_no_value=True)
+        parser = _settings_parser()
     missing = [setting for setting in utils.default_settings.DEFAULT_SETTINGS
                if not parser.has_option("env", setting.name)]
     if missing:
