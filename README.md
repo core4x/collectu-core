@@ -260,6 +260,8 @@ Detailed instructions are available at [collectu.de/docs](https://collectu.de/do
 **Secure commissioning (initial start-up):**
 
 1. Change the default local admin credentials (`local_admin_username` / `local_admin_password` in `settings.ini`).
+   The first start creates `settings.ini` with the defaults and a generated password. Every later start adds the
+   settings a new version brings, and leaves the existing ones as they are.
    For people who only watch the machine, set a local viewer password (`local_viewer_password`) instead of sharing them.
 2. Enable authentication: set `api_authentication = 1`.
 3. Restrict network exposure: set `api_host` to a specific interface or firewall port `8181`;

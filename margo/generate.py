@@ -5,7 +5,8 @@ Writes the settings of Collectu Core into the Margo package from one table, so a
 - the environment of compose.yaml,
 - chart/values.yaml.
 
-Add a setting of settings.ini to the table below and run `python margo/generate.py`. Standard library only.
+Add a setting of src/utils/default_settings.py to the table below and run `python margo/generate.py`. Standard library
+only.
 """
 import pathlib
 import re

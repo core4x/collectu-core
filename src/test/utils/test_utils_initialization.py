@@ -13,6 +13,7 @@ from unittest import mock
 # Internal imports.
 import config
 import data_layer
+import utils.default_settings
 import utils.hierarchy
 import utils.initialization
 import utils.plugin_interface
@@ -166,9 +167,8 @@ class TestSettingsFile(GlobalStateTestCase):
     what is missing on the first start is generated and written back.
     """
 
-    VARIABLES = ("APP_ID", "LOCAL_ADMIN_PASSWORD", "APP_DESCRIPTION", "API_PORT", "HUB_API_ACCESS_TOKEN",
-                 "HUB_USERNAME", "REPORT_TO_HUB", "GIT_ACCESS_TOKEN", "ENTERPRISE", "HIERARCHY_PATH", "SITE", "AREA",
-                 "WORK_CENTER", "WORK_UNIT", "EQUIPMENT_MODULE")
+    VARIABLES = ("APP_ID", "HUB_USERNAME", "GIT_ACCESS_TOKEN", "HIERARCHY_PATH", "NEW_SETTING",
+                 *(setting.name.upper() for setting in utils.default_settings.DEFAULT_SETTINGS))
     """The variables the tests below read. Unset, so the environment running the tests does not leak into them."""
 
     def setUp(self):
@@ -194,7 +194,7 @@ class TestSettingsFile(GlobalStateTestCase):
     def test_the_settings_become_environment_variables(self):
         self._write_settings(api_port="8181")
 
-        self.assertFalse(utils.initialization.load_and_process_settings_file(), "Nothing had to be written back.")
+        self.assertFalse(utils.initialization.load_and_process_settings_file(), "Nothing had to be generated.")
 
         self.assertEqual((os.environ["API_PORT"], os.environ["APP_DESCRIPTION"]), ("8181", "press-3"))
         self.assertEqual(data_layer.settings["API_PORT"], "8181")
@@ -220,11 +220,11 @@ class TestSettingsFile(GlobalStateTestCase):
 
     def test_a_new_app_id_is_generated_and_kept_in_the_data_directory_alone(self):
         """
-        The settings file is part of the image of a container, and the data directory is what the container keeps.
+        A recreated container starts with a new settings file, and the data directory is what the container keeps.
         """
         self._write_settings()
 
-        self.assertFalse(utils.initialization.load_and_process_settings_file(), "Nothing had to be written back.")
+        self.assertFalse(utils.initialization.load_and_process_settings_file(), "Nothing had to be generated.")
 
         app_id = os.environ["APP_ID"]
         self.assertEqual(str(uuid.UUID(app_id)), app_id)
@@ -234,13 +234,13 @@ class TestSettingsFile(GlobalStateTestCase):
 
     def test_a_recreated_container_keeps_its_app_id(self):
         """
-        A new container starts from the settings file of the image, which names no app id. A new one would register
-        the app at the hub a second time.
+        A new container starts with a new settings file, which names no app id. A new app id would register the app at
+        the hub a second time.
         """
         self._write_settings()
         utils.initialization.load_and_process_settings_file()
         first = os.environ.pop("APP_ID")
-        # The container is recreated: the settings file is the image's again, the data directory is still there.
+        # The container is recreated: the settings file is a new one, the data directory is still there.
         self._write_settings()
         with self.assertLogs(config.APP_NAME.lower(), level="INFO") as logs:
             utils.initialization.load_and_process_settings_file()
@@ -395,10 +395,112 @@ class TestSettingsFile(GlobalStateTestCase):
         self.assertEqual(os.environ["HUB_API_ACCESS_TOKEN"], "the-file-token")
         self.assertFalse(os.path.exists(os.path.join(self.root, "git_access_token.txt")))
 
-    def test_a_missing_settings_file_is_reported(self):
+    def _content(self) -> str:
+        with open(os.path.join(self.root, config.SETTINGS_FILENAME), encoding="utf-8") as file:
+            return file.read()
+
+    def test_a_missing_settings_file_is_created_with_the_defaults(self):
+        self.assertTrue(utils.initialization.load_and_process_settings_file(), "This is the first start.")
+
+        settings = self._read_settings()
+        self.assertEqual({name: value for name, value in settings.items()
+                          if name not in ("local_admin_password", "app_description")},
+                         {setting.name: setting.default for setting in utils.default_settings.DEFAULT_SETTINGS
+                          if setting.name not in ("local_admin_password", "app_description")})
+        self.assertEqual(len(settings["local_admin_password"]), 16)
+        self.assertEqual(settings["app_description"], socket.gethostname())
+        self.assertIn("# port of the api.\napi_port = 8181\n", self._content())
+        self.assertEqual((os.environ["API_PORT"], data_layer.settings["API_PORT"]), ("8181", "8181"))
+
+    def test_an_empty_settings_file_is_filled_with_the_defaults(self):
+        self._write_file(config.SETTINGS_FILENAME, "")
+
+        self.assertTrue(utils.initialization.load_and_process_settings_file())
+
+        self.assertEqual(set(self._read_settings()),
+                         {setting.name for setting in utils.default_settings.DEFAULT_SETTINGS})
+
+    def test_a_setting_the_file_lacks_is_added_with_its_default(self):
+        """
+        That is how a setting a new version brings gets into the settings file after an update.
+        """
+        self._write_file(config.SETTINGS_FILENAME, "[env]\n# my own comment.\nsite = Stuttgart\narea = \n"
+                                                   "local_admin_password = secret\napp_description = press-3\n"
+                                                   "report_to_hub = 0\nmy_own_setting = 1\n")
+        new = utils.default_settings.Setting("new_setting", "42", "what a new version brings.")
+
+        with mock.patch.object(utils.default_settings, "DEFAULT_SETTINGS",
+                               (*utils.default_settings.DEFAULT_SETTINGS, new)), \
+                self.assertLogs(utils.initialization.logger, level="INFO") as logs:
+            self.assertFalse(utils.initialization.load_and_process_settings_file(),
+                             "A new setting does not make this the first start.")
+
+        self.assertEqual((os.environ["NEW_SETTING"], data_layer.settings["NEW_SETTING"]), ("42", "42"))
+        self.assertTrue(self._content().startswith(
+            "[env]\n# my own comment.\nsite = Stuttgart\narea = \nlocal_admin_password = secret\n"
+            "app_description = press-3\nreport_to_hub = 0\nmy_own_setting = 1\n"), self._content())
+        self.assertTrue(self._content().rstrip().endswith("# what a new version brings.\nnew_setting = 42"),
+                        self._content())
+        self.assertTrue(any("new_setting" in line for line in logs.output), logs.output)
+
+    def test_a_deleted_line_does_not_permit_what_it_switched_off(self):
+        """
+        Without these settings, the app executes no remote command, and installs and downloads nothing by itself.
+        """
+        self._write_settings()
+
+        utils.initialization.load_and_process_settings_file()
+
+        settings = self._read_settings()
+        self.assertEqual((settings["allowed_commands"], settings["auto_install"], settings["auto_download"]),
+                         ("", "0", "0"))
+        self.assertEqual((os.environ["ALLOWED_COMMANDS"], os.environ["AUTO_INSTALL"], os.environ["AUTO_DOWNLOAD"]),
+                         ("", "0", "0"))
+
+    def test_a_settings_file_which_lacks_nothing_is_not_written(self):
+        self._write_file(config.SETTINGS_FILENAME, "[env]\nLOCAL_ADMIN_PASSWORD=secret\n" + "".join(
+            f"{setting.name}={setting.default or 'x'}\n" for setting in utils.default_settings.DEFAULT_SETTINGS
+            if setting.name not in ("local_admin_password", "report_to_hub")) + "report_to_hub=0\n")
+        content = self._content()
+
+        self.assertFalse(utils.initialization.load_and_process_settings_file())
+
+        self.assertEqual(self._content(), content)
+
+    def test_an_environment_variable_wins_over_the_default_of_a_setting_the_file_lacks(self):
+        self._write_settings()
+        os.environ["API_PORT"] = "9000"
+
+        utils.initialization.load_and_process_settings_file()
+
+        self.assertEqual((os.environ["API_PORT"], data_layer.settings["API_PORT"]), ("9000", "9000"))
+        self.assertEqual(self._read_settings()["api_port"], "8181")
+
+    @unittest.skipUnless(os.name == "posix", "The size of a file can only be limited on posix.")
+    def test_a_setting_which_can_not_be_added_to_the_file_is_used_all_the_same(self):
+        """
+        A settings file mounted read-only is one the app can still start with.
+        """
+        self._write_settings(site="Stuttgart")
+        os.environ["ENTERPRISE"] = "acme"
+        content = self._content()
+
+        with full_disk(), self.assertLogs(utils.initialization.logger, level="WARNING") as logs:
+            utils.initialization.load_and_process_settings_file()
+
+        self.assertEqual(self._content(), content)
+        self.assertEqual(os.environ["API_PORT"], "8181")
+        self.assertEqual(os.environ["HIERARCHY_PATH"], "acme/Stuttgart/press-3")
+        self.assertFalse(any("Could not initialize application" in line for line in logs.output), logs.output)
+
+    def test_a_settings_file_which_can_not_be_read_is_reported_and_left_alone(self):
+        self._write_file(config.SETTINGS_FILENAME, "local_admin_password = secret\n")
+
         with self.assertLogs(utils.initialization.logger, level="ERROR") as logs:
             self.assertFalse(utils.initialization.load_and_process_settings_file())
+
         self.assertIn("Could not initialize application", logs.output[0])
+        self.assertEqual(self._content(), "local_admin_password = secret\n")
 
     def test_changed_settings_are_written_back(self):
         self._write_settings(api_port="8181", site="")
