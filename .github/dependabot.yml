@@ -1,0 +1,18 @@
+# Proposes new versions of the actions the workflow uses, which are pinned to a commit there (see workflows/main.yml).
+# Read from the default branch only.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    # main never gets ahead of development, so everything goes there first.
+    target-branch: development
+    schedule:
+      interval: weekly
+    # One pull request for all of them.
+    groups:
+      actions:
+        patterns:
+          - "*"
+    # A commit of this type makes no release.
+    commit-message:
+      prefix: ci
