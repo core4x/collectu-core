@@ -352,6 +352,94 @@ class TestProcessorModule(GlobalStateTestCase):
         self.assertTrue(processor.received.wait_for(2))
         self.assertEqual(processor.received.items, [1, 2], "A waiting data object was resolved instead.")
 
+    def _assert_local_variables_are_those_of_the_own_data_object(self, cls):
+        """
+        Two threads of the module process a data object each at the same time, and resolve ${local.value} only once
+        both of them have started.
+
+        :param cls: The processor. It waits for `both` in _run, before it appends the given and the resolved value.
+        """
+        processor = self._processor(cls)
+        processor.configuration.worker_count = 2
+        processor.run(_data(1))
+        processor.run(_data(2))
+        self.assertTrue(processor.received.wait_for(2))
+        self.assertEqual(sorted(processor.received.items), [(1, 1), (2, 2)])
+
+    def test_local_variables_are_those_of_the_own_data_object_with_several_threads(self):
+        class Resolving(_Processor):
+            both = threading.Barrier(2)
+
+            def _run(self, data: models.Data) -> None:
+                self.both.wait(TIMEOUT)
+                self.received.append((data.fields["value"], self._dyn("${local.value}", "int")))
+
+        self._assert_local_variables_are_those_of_the_own_data_object(Resolving)
+
+    def test_local_variables_are_those_of_the_own_data_object_in_an_async_run(self):
+        class Resolving(_Processor):
+            started_runs = 0
+
+            async def _run(self, data: models.Data) -> None:
+                self.started_runs += 1
+                while self.started_runs < 2:
+                    await asyncio.sleep(0.001)
+                self.received.append((data.fields["value"], self._dyn("${local.value}", "int")))
+
+        self._assert_local_variables_are_those_of_the_own_data_object(Resolving)
+
+    def test_a_module_may_name_the_data_object_local_variables_are_resolved_against(self):
+        class Splitting(_Processor):
+            def _run(self, data: models.Data) -> None:
+                for value in (10, 20):
+                    self.current_input_data = _data(value)
+                    self.received.append(self._dyn("${local.value}", "int"))
+
+        processor = self._processor(Splitting)
+        processor.run(_data(1))
+        self.assertTrue(processor.received.wait_for(2))
+        self.assertEqual(processor.received.items, [10, 20])
+
+    def test_a_thread_of_its_own_resolves_local_variables_against_the_last_data_object(self):
+        """
+        E.g. the one of a module which collects data objects and writes them once in a while.
+        """
+        processor = self._processor()
+        processor.run(_data(1, measurement="temperature"))
+        processor.run(_data(2, measurement="pressure"))
+        self.assertTrue(_handled("processor", 2))
+        self.assertEqual(processor._dyn("${local.measurement}"), "pressure")
+
+    def test_a_buffer_module_does_not_see_the_data_object_of_the_module_it_buffers_for(self):
+        """
+        It is called on the thread of that module.
+        """
+        class Resolving(Buffer):
+            seen = "nothing"
+
+            def store_buffer_data(self, module_id: str, data: models.Data) -> bool:
+                self.seen = self.current_input_data
+                return super().store_buffer_data(module_id, data)
+
+        class Unreachable(_Output):
+            def _run(self, data: models.Data):
+                self._buffer(data)
+                self.received.append(data)
+
+        buffer = Resolving(models.OutputModule(id="buffer", module_name="outputs.test.buffer_1", is_buffer=True))
+        self.pipeline.buffer = buffer
+        self.addCleanup(buffer._release_event_loop)
+        output = Unreachable(models.OutputModule(id="output", module_name="outputs.test.collector_1", buffered=True))
+        self.put("output", output)
+        self.addCleanup(output._release_event_loop)
+        self.addCleanup(_deactivate, output)
+        output.started.set()
+
+        output.run(_data(1))
+
+        self.assertTrue(output.received.wait_for(1))
+        self.assertIsNone(buffer.seen)
+
 
 def _deactivate(module):
     """

@@ -34,6 +34,13 @@ if TYPE_CHECKING:
 _current_sender: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("current_sender", default=None)
 """The id of the module which passed on the data object the current thread processes. See current_sender."""
 
+_current_input: contextvars.ContextVar[tuple[Optional["AbstractReceivingModule"], Optional[models.Data]]] = \
+    contextvars.ContextVar("current_input", default=(None, None))
+"""
+The data object the current thread processes, and the module processing it. See
+AbstractReceivingModule.current_input_data.
+"""
+
 current_module: contextvars.ContextVar[Optional["AbstractModule"]] = contextvars.ContextVar("current_module",
                                                                                            default=None)
 """
@@ -904,8 +911,8 @@ class AbstractReceivingModule(AbstractModule):
 
     def __init__(self, configuration):
         super().__init__(configuration=configuration)
-        self.current_input_data: Optional[models.Data] = None
-        """The data object the module processes. Used for replacing dynamic variables with local data."""
+        self._last_input_data: Optional[models.Data] = None
+        """The last data object the module took on, on whichever thread. See current_input_data."""
         self.inbox: Inbox = Inbox(latest_only=bool(getattr(configuration, "latest_data_only", False)))
         """The data objects waiting for the module."""
         self._queue_monitor = QueueMonitor(logger=self.logger,
@@ -1098,6 +1105,24 @@ class AbstractReceivingModule(AbstractModule):
         """
         return _current_sender.get()
 
+    @property
+    def current_input_data(self) -> Optional[models.Data]:
+        """
+        The data object being processed, which `_dyn` takes the values of local variables (`${local.<key>}`) from. Each
+        thread processing one (in _run, also an async one) has its own. On any other thread, e.g. one the module started
+        itself, it is the last one the module took on.
+
+        A module may set it, e.g. to resolve local variables against each of several data objects it creates in _run.
+        """
+        module, data = _current_input.get()
+        return data if module is self else self._last_input_data
+
+    @current_input_data.setter
+    def current_input_data(self, data: Optional[models.Data]):
+        self._last_input_data = data
+        if _current_input.get()[0] is self:
+            _current_input.set((self, data))
+
     def _replay(self) -> Optional[models.Data]:
         """
         A data object to process before the next one of the inbox, e.g. one an output module buffered before.
@@ -1124,8 +1149,9 @@ class AbstractReceivingModule(AbstractModule):
         flow_token = current_flow.set(flow)
         sender_token = _current_sender.set(sender)
         module_token = current_module.set(self)
+        self._last_input_data = data
+        input_token = _current_input.set((self, data))
         try:
-            self.current_input_data = data
             started = time.monotonic()
             result = self._process(data)
             self._metrics.record_processed(time.monotonic() - started)
@@ -1137,6 +1163,7 @@ class AbstractReceivingModule(AbstractModule):
                               .format(self.kind, describe_configuration(self.configuration), str(e)),
                               exc_info=config.EXC_INFO)
         finally:
+            _current_input.reset(input_token)
             current_module.reset(module_token)
             _current_sender.reset(sender_token)
             current_flow.reset(flow_token)
