@@ -465,6 +465,25 @@ class _Output(AbstractOutputModule):
         self.received.append(data.fields["value"])
 
 
+class _Unreachable(_Output):
+    """
+    An output module whose destination is down until it is said to be reachable. Buffers its data meanwhile, as the
+    documentation of _run asks for.
+    """
+
+    def __init__(self, configuration):
+        super().__init__(configuration=configuration)
+        self.reachable = False
+        self.attempts = Received()
+
+    def _run(self, data: models.Data):
+        self.attempts.append(data.fields["value"])
+        if self.reachable:
+            self.received.append(data.fields["value"])
+        else:
+            self._buffer(data)
+
+
 class _AsyncBuffer(Buffer):
     """
     A buffer module whose buffer methods are async, as those of a buffer with an async client are.
@@ -690,6 +709,81 @@ class TestOutputModule(GlobalStateTestCase):
 
         self.assertTrue(output.received.wait_for(3))
         self.assertEqual(output.received.items, [1, 2, 3])
+
+    def _unreachable(self, retry_interval: float) -> tuple["_Unreachable", Buffer]:
+        """
+        :param retry_interval: The seconds until the output tries the buffered data again.
+        :returns: A buffered output whose destination is down, and its buffer.
+        """
+        self.patch_config(RETRY_INTERVAL=retry_interval)
+        return self._output(cls=_Unreachable), self._buffer()
+
+    def _buffered(self, buffer: Buffer) -> list[int]:
+        return [data.fields["value"] for data in buffer.stored["output_buffer"]]
+
+    def test_a_destination_which_is_down_is_left_alone_for_the_retry_interval(self):
+        output, buffer = self._unreachable(retry_interval=60)
+
+        output.run(_data(1))
+
+        self.assertTrue(output.attempts.wait_for(1))
+        self.assertFalse(output.attempts.wait_for(2, timeout=0.3), "It was tried again at once.")
+        self.assertEqual(self._buffered(buffer), [1])
+
+    def test_new_data_is_taken_from_the_inbox_while_the_destination_is_down(self):
+        output, buffer = self._unreachable(retry_interval=60)
+
+        for value in (1, 2, 3):
+            output.run(_data(value))
+
+        self.assertTrue(wait_for(lambda: self._buffered(buffer) == [1, 2, 3]), self._buffered(buffer))
+        self.assertEqual(len(output.inbox), 0)
+
+    def test_the_buffered_data_is_tried_again_after_the_retry_interval(self):
+        output, _ = self._unreachable(retry_interval=0.05)
+
+        output.run(_data(1))
+
+        self.assertTrue(output.attempts.wait_for(2), "It was not tried again without new data.")
+        output.reachable = True
+        self.assertTrue(output.received.wait_for(1))
+        self.assertEqual(output.received.items, [1])
+
+    def test_the_buffered_data_is_stored_as_soon_as_new_data_could_be_stored(self):
+        output, buffer = self._unreachable(retry_interval=60)
+        for value in (1, 2):
+            output.run(_data(value))
+        self.assertTrue(wait_for(lambda: self._buffered(buffer) == [1, 2]), self._buffered(buffer))
+
+        output.reachable = True
+        output.run(_data(3))
+
+        self.assertTrue(output.received.wait_for(3), "The buffered data waited for the retry interval.")
+        self.assertEqual(output.received.items, [3, 1, 2])
+
+    def test_an_async_run_which_buffers_its_data_is_not_tried_again_at_once_either(self):
+        class AsyncUnreachable(_Unreachable):
+            async def _run(self, data: models.Data):
+                self.attempts.append(data.fields["value"])
+                await self._buffer_async(data)
+
+        self.patch_config(RETRY_INTERVAL=60)
+        self._buffer()
+        output = self._output(cls=AsyncUnreachable)
+
+        output.run(_data(1))
+
+        self.assertTrue(output.attempts.wait_for(1))
+        self.assertFalse(output.attempts.wait_for(2, timeout=0.3), "It was tried again at once.")
+
+    def test_data_buffered_since_the_inbox_was_full_is_stored_without_waiting(self):
+        self.patch_config(RETRY_INTERVAL=60)
+        output, _ = self._output(), self._buffer()
+
+        output._inbox_full(_data(1))
+        output._start_consumers()
+
+        self.assertTrue(output.received.wait_for(1), "A full inbox says nothing about the destination.")
 
     def test_data_is_buffered_when_the_inbox_is_full(self):
         self.patch_config(STOP_LIMIT=2)

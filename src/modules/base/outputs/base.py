@@ -43,6 +43,11 @@ class AbstractOutputModule(AbstractReceivingModule):
         """
         pass
 
+    def __init__(self, configuration):
+        super().__init__(configuration=configuration)
+        self._replay_from: float = 0.0
+        """When (time.monotonic) the buffered data is tried again. Lies ahead while the destination is not reachable."""
+
     def _worker_count(self) -> int:
         """
         :returns: 1 - an output module stores one data object at a time.
@@ -70,13 +75,19 @@ class AbstractOutputModule(AbstractReceivingModule):
 
         :param data: The data object.
         """
-        if not self._buffer(data=data, invalid=False):
+        if not self._store_in_buffer(data=data, invalid=False):
             super()._inbox_full(data)
 
     def _replay(self) -> Optional[models.Data]:
         """
-        :returns: The oldest data object the module buffered before, so it is stored before the ones of the inbox.
+        While the destination is not reachable, the buffered data is tried again every config.RETRY_INTERVAL seconds only.
+        The data of the inbox is taken on meanwhile: the first data object which could be stored ends the waiting.
+
+        :returns: The oldest data object the module buffered before, so it is stored before the ones of the inbox. None
+                  if there is none, or while waiting for the destination.
         """
+        if time.monotonic() < self._replay_from:
+            return None
         return self._get_buffer()
 
     def _process(self, data: models.Data) -> None:
@@ -85,6 +96,8 @@ class AbstractOutputModule(AbstractReceivingModule):
 
         :param data: The data object.
         """
+        # Set again by _buffer, if _run can not reach the destination.
+        self._replay_from = 0.0
         self._invoke(self._run, data)
         flow = current_flow.get()
         if flow is not None:
@@ -129,14 +142,26 @@ class AbstractOutputModule(AbstractReceivingModule):
         Forwards data that could not be stored to a configured buffer module.
         Only done if the module is buffered (configuration.buffered) - which the buffer module itself never is.
 
-        If invalid is False, the data is stored under the module's buffer key and will
-        be retried by _replay once the destination becomes reachable again.
+        If invalid is False, the destination is not reachable: the data is stored under the module's buffer key and
+        is retried by _replay every config.RETRY_INTERVAL seconds, until the destination is reachable again.
         If invalid is True, the data is stored under the module's bin key and will not
         be retried, since the failure is assumed to be caused by the data itself rather
         than a connectivity problem.
 
         An async store_buffer_data is awaited on the event loop of the buffer module (see ModuleEventLoop),
         which blocks the calling thread until it returned. An async _run therefore awaits _buffer_async instead.
+
+        :param data: The data object to be buffered.
+        :param invalid: If True, the data is written to the _bin table and not retried.
+        :returns: True if the data was successfully forwarded to the buffer, False otherwise.
+        """
+        if not invalid:
+            self._replay_from = time.monotonic() + config.RETRY_INTERVAL
+        return self._store_in_buffer(data=data, invalid=invalid)
+
+    def _store_in_buffer(self, data: models.Data, invalid: bool) -> bool:
+        """
+        Hands a data object to the buffer module, see _buffer.
 
         :param data: The data object to be buffered.
         :param invalid: If True, the data is written to the _bin table and not retried.
