@@ -1014,6 +1014,15 @@ class TestRestartApplication(unittest.TestCase):
         execv.assert_called_once_with("/opt/collectu core/venv/bin/python",
                                       ["/opt/collectu core/venv/bin/python", "main.py", "--cold"])
 
+    def test_the_app_restarts_wherever_it_was_started_from(self):
+        """
+        It works in its src folder, so the path it was started with ('python src/main.py') leads nowhere any more.
+        """
+        for path in ("main.py", os.path.join("src", "main.py"), os.path.join(os.sep, "opt", "collectu", "main.py")):
+            with self.subTest(path=path):
+                execv, _ = self.restart("linux", "python", [path, "--cold"])
+                execv.assert_called_once_with("python", ["python", "main.py", "--cold"])
+
     def test_on_windows_an_argument_with_a_space_is_quoted(self):
         """
         os.execv joins the arguments to one command line there, as they are. An interpreter below a folder with a

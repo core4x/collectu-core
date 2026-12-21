@@ -35,7 +35,8 @@ except Exception:
 
 def restart_arguments() -> list[str]:
     """
-    The arguments the application is started again with: the interpreter, and what it was started with.
+    The arguments the application is started again with: the interpreter, and what it was started with. The script is
+    named without its folder, since that folder is the working directory of the app (see main.py).
 
     On Windows each of them is quoted where it needs to be. A Windows process is not handed a list of
     arguments but one command line, which os.execv builds by joining the arguments with spaces - as they
@@ -44,7 +45,7 @@ def restart_arguments() -> list[str]:
 
     :returns: The arguments for os.execv.
     """
-    arguments = [sys.executable] + sys.argv
+    arguments = [sys.executable, os.path.basename(sys.argv[0]), *sys.argv[1:]]
     if sys.platform == "win32":
         return [subprocess.list2cmdline([argument]) for argument in arguments]
     return arguments
