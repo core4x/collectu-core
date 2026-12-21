@@ -362,7 +362,8 @@ def _check_for_updates(with_submodule: bool = True) -> _Update:
 
         # Update local refs. The tags with them, since a release is a tag; --force, since a tag moved upstream would
         # otherwise fail the whole fetch - and whatever it points to now has to pass the signature check anyway.
-        repo.git.fetch("origin", "--tags", "--force")
+        # Without the interface, which git would fetch along: not being allowed to is no reason to miss an update.
+        repo.git.fetch("origin", "--tags", "--force", "--no-recurse-submodules")
 
         update = _pending_update(repo)
         # Logged as errors either way: a release tag that does not hold is either a broken release or somebody
@@ -406,9 +407,128 @@ def check_for_updates(with_submodule: bool = True) -> int:
     return update.commits if update.target else 0
 
 
+def _number_of_stashes(repo) -> int:
+    """
+    How many stashes the repository of the app holds, the ones the user made by hand included.
+
+    :param repo: The repository of the app.
+    :returns: The number of stashes.
+    """
+    return len(repo.git.stash("list").splitlines())
+
+
+def _put_back_local_changes(repo) -> str:
+    """
+    Apply the newest stash to the working tree. Git puts back every change which does not conflict. A file which does
+    is left as the installed version has it, without conflict markers, and the stash is kept.
+
+    :param repo: The repository of the app.
+    :returns: What could not be put back, or an empty string.
+    :raises git.exc.GitCommandError: If the conflicts can not be cleaned up.
+    """
+    try:
+        repo.git.stash("pop")
+        return ""
+    except git.exc.GitCommandError as e:
+        # Names an untracked file which the installed version has as well.
+        reason = str(e.stderr).strip()
+    conflicts = [name for name in repo.git.diff("--name-only", "--diff-filter=U", "-z").split("\0") if name]
+    # Marks the conflicts as resolved, without changing a file.
+    repo.git.reset()
+    if conflicts:
+        # A file the installed version does not have any more stays as the user changed it.
+        tracked = repo.git(literal_pathspecs=True).ls_files("-z", "--", *conflicts).split("\0")
+        tracked = [name for name in tracked if name]
+        if tracked:
+            repo.git(literal_pathspecs=True).checkout("HEAD", "--", *tracked)
+    return ("Not every local change could be put back. They remain stashed (git stash list): {0}"
+            .format(" ".join(filter(None, [", ".join(conflicts), reason]))))
+
+
+def _roll_back(repo, installed: str, target: str | None, stashed: bool):
+    """
+    Make the working tree what it was before an update which failed. What can not be done is logged.
+
+    :param repo: The repository of the app.
+    :param installed: The id of the commit which was installed.
+    :param target: The id of the commit which could not be installed, if it was tried.
+    :param stashed: Whether the local changes were stashed.
+    """
+    try:
+        repo.git.reset("--hard", installed)
+        if target:
+            # Git leaves the files it wrote already, if the installed version does not have them.
+            added = repo.git.diff("--name-only", "--no-renames", "--diff-filter=A", "-z", installed, target)
+            added = [name for name in added.split("\0") if name]
+            if added:
+                repo.git(literal_pathspecs=True).clean("--force", "--quiet", "--", *added)
+        problem = _put_back_local_changes(repo) if stashed else ""
+        if problem:
+            logger.warning(problem)
+        logger.info("The update failed, and the version which was installed is restored.")
+    except Exception as e:
+        logger.error("Could not restore the version which was installed ({0}){1}: {2}"
+                     .format(installed, ". The local changes remain stashed (git stash list)" if stashed else "",
+                             str(e)), exc_info=config.EXC_INFO)
+
+
+def _install(repo, target: str) -> bool:
+    """
+    Make the working tree a commit, with all local changes stashed: tracked and untracked files, but not the ignored
+    ones - the settings and the tokens stay where they are. If that fails, everything is as it was.
+
+    :param repo: The repository of the app.
+    :param target: The id of the commit.
+    :returns: Whether there were local changes to stash. Otherwise, the newest stash is one the user made by hand.
+    :raises git.exc.GitCommandError: If the commit can not be installed.
+    """
+    installed = repo.head.commit.hexsha
+    # Marks conflicts left by an earlier update as resolved, without changing a file. Git stashes nothing before.
+    repo.git.reset()
+    stashes_before = _number_of_stashes(repo)
+    try:
+        repo.git.stash("push", "-u", "-m", "auto-update")
+    except Exception:
+        # Git fails after stashing if it can not remove a file from the working tree.
+        if _number_of_stashes(repo) > stashes_before:
+            _roll_back(repo, installed, target=None, stashed=True)
+        raise
+    stashed = _number_of_stashes(repo) > stashes_before
+    try:
+        # By its id rather than by the tag or the branch, which a fetch in the meantime could have moved somewhere
+        # unverified.
+        repo.git.reset("--hard", target)
+    except Exception:
+        _roll_back(repo, installed, target=target, stashed=stashed)
+        raise
+    return stashed
+
+
+def _update_interface(repo) -> str:
+    """
+    Update the interface submodule to what the installed version of the app names, if it is used here.
+
+    :param repo: The repository of the app.
+    :returns: Why it could not be updated, or an empty string. It is what it was before then.
+    """
+    if not check_git_access_token() or folder_exists_and_empty("./interface"):
+        logger.info("Updating app...")
+        return ""
+    logger.info("Updating app and submodules...")
+    try:
+        repo.git.submodule("sync", "--recursive")  # Update .git/config
+        _update_submodules(repo, "--init", "--recursive", "--force")
+        return ""
+    except Exception as e:
+        return "The interface could not be updated and stays as it was: {0}".format(str(e))
+
+
 def update_app() -> str:
     """
-    Pulls updates and restarts if needed.
+    Installs the pending update and restarts. Local changes are put back on top of it, where they do not conflict.
+
+    An update which can not be installed leaves the installation as it was. An interface which can not be updated does
+    not hold back the app.
 
     :return: Status message.
     """
@@ -427,42 +547,17 @@ def update_app() -> str:
 
     try:
         repo = _repository()
-
-        # --- AUTO-UPDATER POLICY ---
-        # Never merge on dirty trees. Never prompt. Remote always updates.
-
-        # 1. Stash ALL local changes (tracked + untracked).
-        # Record whether this actually created a stash. On a clean tree 'stash push' stores
-        # nothing, and the 'stash pop' in step 4 would pop what the user stashed by hand.
-        stashes_before = len(repo.git.stash("list").splitlines())
-        repo.git.stash("push", "-u", "-m", "auto-update")
-        stash_created = len(repo.git.stash("list").splitlines()) > stashes_before
-        # 2. Force the working tree to the commit that was verified (deterministic update). By its id rather than
-        # by the tag or the branch, which a fetch in the meantime could have moved somewhere unverified.
-        repo.git.reset("--hard", update.target)
-        # 3. Update submodules if applicable.
-        if check_git_access_token() and not folder_exists_and_empty("./interface"):
-            logger.info("Updating app and submodules...")
-            try:
-                repo.git.submodule("sync", "--recursive")  # Update .git/config
-                _update_submodules(repo, "--init", "--recursive", "--force")
-            except Exception as e:
-                logger.error("Could not update app submodule: {0}".format(str(e)), exc_info=config.EXC_INFO)
-        else:
-            logger.info("Updating app...")
-        # 4. Best-effort restore local changes, but only the ones we stashed ourselves.
-        if stash_created:
-            try:
-                repo.git.stash("pop")
-            except git.exc.GitCommandError:
-                # Do NOT fail updater — stash is preserved for safety.
-                logger.warning("Local changes could not be reapplied automatically. They remain stashed.")
+        stashed = _install(repo, update.target)
+        problems = [_update_interface(repo), _put_back_local_changes(repo) if stashed else ""]
 
         # Refresh version info.
         check_for_updates(with_submodule=False)
 
         message = f"Successfully updated. {update.commits} new commit(s) applied."
         logger.info(message)
+        for problem in filter(None, problems):
+            logger.error(problem)
+            message += f" {problem}"
         restart_application()
         return message
     except Exception as e:

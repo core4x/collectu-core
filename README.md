@@ -281,6 +281,10 @@ release whose signature it has verified and restarts automatically. A plain `git
 whatever the branch points to, without that check. Docker users pull the latest image and recreate
 the container. See [SECURITY.md](SECURITY.md#integrity-of-updates).
 
+`settings.ini` and the token files are not touched by an update. Your own changes to other files are
+put back afterwards; the log names those which do not fit the new version, and `git stash list` still
+has them. If an update can not be installed, the installed version stays.
+
 **Automatic security updates:** Automatic product updates are opt-in and off by default. With
 `Auto-update` switched on in an app's settings on the Collectu Hub (`Account` → `Apps`), the Hub
 sends the app an `update` command on every push to the Collectu Core repository; the app installs
