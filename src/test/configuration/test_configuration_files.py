@@ -168,6 +168,18 @@ class TestValidateConfiguration(AppTestCase):
         self.assertEqual(configuration[0].measurement, "\U0001F7E2 ok")
         self.assertEqual(configuration_dict[0]["measurement"], "\U0001F7E2 ok")
 
+    def test_a_tag_naming_python_code_is_refused(self):
+        for content in ("!!python/name:os.system", "!!python/object/apply:os.getcwd []", "!!python/module:os"):
+            with self.subTest(content=content), self.assertRaises(yaml.YAMLError):
+                configuration_validation.parse_configuration(f"- id: {content}\n")
+
+    def test_every_value_a_configuration_may_hold_is_read_as_it_was_written(self):
+        values = {"text": "a: b # c\nline\ttab", "looks like a number": "1e3", "looks like a bool": "on",
+                  "looks like a date": "2024-01-01", "quotes": "'\"", "empty": "", "none": None, "bool": True,
+                  "integer": 1, "float": 1.5, "infinite": float("inf"), "nested": [1, [2, {}], {"a": {"b": []}}],
+                  "accent": "Prüfstand", "emoji": "\U0001F7E2"}
+        self.assertEqual(configuration_validation.parse_configuration(yaml.dump([values])), [values])
+
     def test_a_surrogate_without_its_other_half_is_replaced(self):
         _, configuration_dict, errors = self._validate('[{"id": "source", "module_name": '
                                                        '"inputs.test.source_1.variable", "version": 1, '

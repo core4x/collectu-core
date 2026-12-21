@@ -786,6 +786,27 @@ class TestModuleFiles(_ModuleFolderTestCase):
             utils.plugin_interface.write_module_to_file(module_name="helpers.test_1", code="# Code.\n")
         self.assertEqual(os.listdir(self.folder), [])
 
+    def test_a_name_which_is_a_path_is_refused(self):
+        """
+        It would lead out of the modules folder.
+        """
+        outside = os.path.join(self.root, "outside")
+        existing = os.path.join(self.root, "existing.py")
+        with open(existing, "w", encoding="utf-8") as file:
+            file.write("# Not a module.\n")
+        for name in (f"outputs.{outside}", f"outputs.{outside}/new_1", f"outputs.{existing[:-len('.py')]}",
+                     "outputs.test/collector_1", "outputs.test..collector_1", "outputs."):
+            for custom_folder in ("", "custom"):
+                with self.subTest(name=name, custom_folder=custom_folder):
+                    os.environ["CUSTOM_MODULE_FOLDER"] = custom_folder
+                    with self.assertRaisesRegex(ValueError, "module name"):
+                        utils.plugin_interface.write_module_to_file(module_name=name, code="# Code.\n",
+                                                                    import_module=False)
+        self.assertFalse(os.path.exists(outside + ".py") or os.path.exists(outside))
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "outputs")))
+        with open(existing, encoding="utf-8") as file:
+            self.assertEqual(file.read(), "# Not a module.\n")
+
     def test_a_module_of_the_custom_module_folder_is_updated_there(self):
         os.environ["CUSTOM_MODULE_FOLDER"] = "custom"
         custom = self.write("custom/outputs/test/collector_1.py", "# Old code.\n")

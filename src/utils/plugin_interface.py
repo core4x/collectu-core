@@ -739,6 +739,7 @@ def write_module_to_file(module_name: str, code: str, import_module: bool = True
     :param module_name: The module to write.
     :param code: The module code to be written.
     :param import_module: Do you want to directly import the module.
+    :raises ValueError: If a part of the module name is a path.
     """
     # Check if a custom module folder exists.
     custom_folder_path = get_custom_module_folder()
@@ -751,6 +752,10 @@ def write_module_to_file(module_name: str, code: str, import_module: bool = True
         raise Exception("Unknown module: {0}.".format(module_name))
 
     path_list = module_name.split(".")[1:]
+    # Each part names a folder or the file, so the file is always inside the modules folder. A part such as '/etc/x' or
+    # 'a/b' would lead elsewhere.
+    if not path_list or any(not part or pathlib.PurePath(part).name != part for part in path_list):
+        raise ValueError("Invalid module name: {0}.".format(module_name))
     path_list[-1] += ".py"
 
     # This is the file path including the file name. An existing file in the custom module
