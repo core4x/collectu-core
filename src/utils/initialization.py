@@ -3,6 +3,7 @@ Gets executed at start-up and sets all (default) environment variables given in 
 Furthermore, all defined third party requirements are checked and installed.
 """
 from configparser import ConfigParser
+import io
 import os
 import re
 import logging
@@ -16,6 +17,7 @@ import base64
 # Internal imports.
 import config
 import data_layer
+import utils.files
 import utils.hierarchy
 import utils.plugin_interface
 
@@ -87,8 +89,7 @@ def _remember_app_id(app_id: str) -> None:
         return
     try:
         os.makedirs(os.path.dirname(APP_ID_PATH), exist_ok=True)
-        with open(APP_ID_PATH, "w", encoding=config.ENCODING) as file:
-            file.write(app_id + "\n")
+        utils.files.write_text(APP_ID_PATH, app_id + "\n")
     except OSError as e:
         logger.warning("Could not remember the app id in {0}: {1}. In a container it is lost with the container "
                        "unless APP_ID is set or the data directory is a volume.".format(APP_ID_PATH, str(e)))
@@ -171,6 +172,21 @@ def check_installed_app_packages():
             else:
                 logger.critical("Wrong package version: {0}. AUTO_INSTALL is disabled, skipping upgrade."
                                 .format(required_package_str))
+
+
+def _write_settings_file(path: str, parser: ConfigParser):
+    """
+    Write the settings back into the settings file. If that fails, the existing file is kept.
+
+    Caution: the parser turns the name of every setting into lower case.
+
+    :param path: The path of the settings file.
+    :param parser: The settings.
+    :raises OSError: If the file can not be written.
+    """
+    content = io.StringIO()
+    parser.write(content)
+    utils.files.write_text(path, content.getvalue())
 
 
 def load_and_process_settings_file() -> bool:
@@ -301,8 +317,7 @@ def load_and_process_settings_file() -> bool:
 
         # Write updated settings.ini file.
         if updated:
-            with open(settings_path, 'w', encoding=config.ENCODING) as settings_file:  # Caution: everything is automatically lowered...
-                parser.write(settings_file)
+            _write_settings_file(settings_path, parser)
 
         # Everything the path is built from is now set, including the hub username if it
         # could be resolved above. If it could not, main.py keeps retrying and refreshes
@@ -334,8 +349,7 @@ def update_env_variables():
                 continue
             parser.set('env', key.lower(), value)
 
-        with open(settings_path, 'w', encoding=config.ENCODING) as settings_file:  # Caution: everything is automatically lowered...
-            parser.write(settings_file)
+        _write_settings_file(settings_path, parser)
 
         # A hierarchy level may have just been edited. The derived path is not one of the
         # settings above - it is not the operator's to set - so it has to be rebuilt here.

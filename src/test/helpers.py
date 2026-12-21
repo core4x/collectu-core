@@ -12,6 +12,7 @@ modules use, a variable module produces data, a tag module enriches it, a proces
 is where it ends. Their data is produced by the test, through `emit`, rather than on a schedule of their own.
 """
 import collections
+import contextlib
 import importlib.util
 import logging.handlers
 import os
@@ -64,6 +65,22 @@ def wait_for(predicate, timeout: float = TIMEOUT) -> bool:
             return False
         time.sleep(0.01)
     return True
+
+
+@contextlib.contextmanager
+def full_disk():
+    """
+    Every file this process writes ends after a few bytes meanwhile, with an OSError - as on a disk which is full.
+    Posix only.
+    """
+    import resource
+
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (10, limits[1]))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
 
 
 JSONSCHEMA_AVAILABLE: bool = importlib.util.find_spec("jsonschema") is not None

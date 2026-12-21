@@ -17,7 +17,7 @@ import utils.hierarchy
 import utils.initialization
 import utils.plugin_interface
 import utils.resilient_session
-from test.helpers import GlobalStateTestCase
+from test.helpers import GlobalStateTestCase, full_disk
 
 # Third party imports.
 import requests
@@ -374,6 +374,28 @@ class TestSettingsFile(GlobalStateTestCase):
 
         self.assertEqual((os.environ["API_PORT"], self._read_settings()["api_port"]), ("9001", "9001"))
         self.assertEqual(os.environ["HIERARCHY_PATH"], "acme/Stuttgart/press-3")
+
+    @unittest.skipUnless(os.name == "posix", "The size of a file can only be limited on posix.")
+    def test_the_settings_file_is_kept_if_changed_settings_can_not_be_written_back(self):
+        self._write_settings(api_port="8181")
+        utils.initialization.load_and_process_settings_file()
+        settings = self._read_settings()
+        data_layer.settings["API_PORT"] = "9001"
+
+        with full_disk(), self.assertLogs(utils.initialization.logger, level="ERROR"):
+            utils.initialization.update_env_variables()
+
+        self.assertEqual(self._read_settings(), settings)
+
+    @unittest.skipUnless(os.name == "posix", "The size of a file can only be limited on posix.")
+    def test_the_settings_file_is_kept_if_a_generated_password_can_not_be_written_back(self):
+        self._write_settings(local_admin_password="", api_port="8181")
+        settings = self._read_settings()
+
+        with full_disk(), self.assertLogs(utils.initialization.logger, level="ERROR"):
+            utils.initialization.load_and_process_settings_file()
+
+        self.assertEqual(self._read_settings(), settings)
 
     def test_settings_which_can_not_be_written_back_are_reported(self):
         with self.assertLogs(utils.initialization.logger, level="ERROR"):

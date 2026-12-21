@@ -15,7 +15,7 @@ import utils.hub_connection
 import configuration_library
 import configuration_validation
 from configuration_library import configuration_files, configuration_path
-from test.helpers import TIMEOUT, AppTestCase, Collector, Source, module_config, wait_for
+from test.helpers import TIMEOUT, AppTestCase, Collector, Source, full_disk, module_config, wait_for
 
 # Third party imports.
 import yaml
@@ -486,12 +486,33 @@ class TestSaveConfiguration(AppTestCase):
         self.assertEqual(self.pipeline.load_file("saved.yml"), {})
         self.assertEqual(self.pipeline.configuration_dict, pipeline)
 
-    def test_a_file_which_could_not_be_written_completely_is_removed(self):
-        with mock.patch.object(yaml, "dump", side_effect=OSError("No space left on device.")):
+    @unittest.skipUnless(os.name == "posix", "The size of a file can only be limited on posix.")
+    def test_a_file_which_can_not_be_written_completely_leaves_nothing_behind(self):
+        with full_disk():
             success, message = configuration_library.save_file(json.dumps(PIPELINE), "saved.yml")
         self.assertFalse(success)
-        self.assertIn("No space left on device.", message)
-        self.assertFalse(os.path.exists(os.path.join(self.root, "configuration", "saved.yml")))
+        self.assertIn("Could not write to configuration file saved.yml", message)
+        self.assertEqual(os.listdir(os.path.join(self.root, "configuration")), [])
+
+    @unittest.skipUnless(os.name == "posix", "The size of a file can only be limited on posix.")
+    def test_the_existing_file_is_kept_if_the_new_one_can_not_be_written(self):
+        configuration_library.save_file(json.dumps(PIPELINE), "saved.yml")
+        changed = [dict(PIPELINE[0], measurement="changed"), PIPELINE[1]]
+
+        with full_disk():
+            success, _ = configuration_library.save_file(json.dumps(changed), "saved.yml")
+
+        self.assertFalse(success)
+        self.assertEqual(self._read("saved.yml"), PIPELINE)
+        self.assertEqual(os.listdir(os.path.join(self.root, "configuration")), ["saved.yml"])
+
+    def test_the_existing_file_is_kept_if_the_new_one_can_not_be_serialized(self):
+        configuration_library.save_file(json.dumps(PIPELINE), "saved.yml")
+        with mock.patch.object(yaml, "dump", side_effect=yaml.YAMLError("cannot represent an object")):
+            success, message = configuration_library.save_file(json.dumps(PIPELINE), "saved.yml")
+        self.assertFalse(success)
+        self.assertIn("cannot represent an object", message)
+        self.assertEqual(self._read("saved.yml"), PIPELINE)
 
 
 class TestConfigurationLibrary(AppTestCase):

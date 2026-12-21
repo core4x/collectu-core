@@ -17,6 +17,7 @@ import config
 import configuration_validation
 import data_layer
 import utils.config_store
+import utils.files
 
 logger = logging.getLogger(config.APP_NAME.lower() + '.' + __name__)
 
@@ -100,7 +101,7 @@ def read_file(filename: str | None = None) -> str:
 def save_file(content: str, filename: str | None = None) -> tuple[bool, str]:
     """
     Create a YAML or JSON configuration file with the given filename and content.
-    Caution: If the file already exists, it is overwritten.
+    Caution: If the file already exists, it is overwritten. If that fails, the existing file is kept.
 
     :param content: The content of the configuration as yaml or json string.
     :param filename: The filename of the configuration.
@@ -126,19 +127,13 @@ def save_file(content: str, filename: str | None = None) -> tuple[bool, str]:
             # Create directory and file.
             file.parent.mkdir(parents=True, exist_ok=True)
             try:
-                # Write content to file.
-                with open(file, 'w', encoding=config.ENCODING) as stream:
-                    if yaml:
-                        stream.write(f'{yaml.dump(configuration_dict)}')
-                    else:
-                        logger.warning("Yaml package is not installed. Trying to serialize content using json...")
-                        json.dump(configuration_dict, stream, indent=4)
+                if yaml:
+                    serialized = yaml.dump(configuration_dict)
+                else:
+                    logger.warning("Yaml package is not installed. Trying to serialize content using json...")
+                    serialized = json.dumps(configuration_dict, indent=4)
+                utils.files.write_text(file, serialized)
             except Exception as e:
-                try:
-                    # Something went wrong, we try to delete the created file.
-                    os.remove(file)
-                except Exception:
-                    pass
                 return False, f"Could not write to configuration file {filename}. {str(e)}"
             logger.info(f"Successfully saved configuration file {filename}.")
             return True, f"Successfully saved configuration file {filename}."
