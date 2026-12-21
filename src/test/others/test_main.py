@@ -60,10 +60,18 @@ class TestMain(unittest.TestCase):
         return names | {"HUB_USERNAME", "GIT_ACCESS_TOKEN", "HIERARCHY_PATH", "APP_ID"}
 
     def _main(self, *arguments: str, **variables: str) -> subprocess.CompletedProcess:
+        return self._run("main.py", *arguments, folder="src", **variables)
+
+    def _run(self, script: str, *arguments: str, folder: str, **variables: str) -> subprocess.CompletedProcess:
         environment = {key: value for key, value in os.environ.items() if key not in self._settings_names()}
         environment.update(PYTHONDONTWRITEBYTECODE="1", **variables)
-        return subprocess.run([sys.executable, "main.py", *arguments], cwd=os.path.join(self.root, "src"),
+        return subprocess.run([sys.executable, script, *arguments], cwd=os.path.join(self.root, folder),
                               env=environment, capture_output=True, text=True, timeout=120)
+
+    def _settings(self) -> configparser.SectionProxy:
+        parser = configparser.ConfigParser()
+        parser.read(os.path.join(self.root, config.SETTINGS_FILENAME), encoding="utf-8")
+        return parser["env"]
 
     def test_the_app_starts_and_tells_what_it_is(self):
         result = self._main("--about")
@@ -79,9 +87,7 @@ class TestMain(unittest.TestCase):
         result = self._main("--about")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-        parser = configparser.ConfigParser()
-        parser.read(os.path.join(self.root, config.SETTINGS_FILENAME), encoding="utf-8")
-        settings = parser["env"]
+        settings = self._settings()
         # The app id is kept in the data directory, not in the settings file.
         self.assertNotIn("app_id", settings)
         with open(os.path.join(self.root, "data", "app_id"), encoding="utf-8") as file:
@@ -103,11 +109,47 @@ class TestMain(unittest.TestCase):
         result = self._main("--about", AUTO_INSTALL="0", REPORT_TO_HUB="0")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        parser = configparser.ConfigParser()
-        parser.read(path, encoding="utf-8")
-        self.assertEqual(set(parser["env"]), {setting.name for setting in utils.default_settings.DEFAULT_SETTINGS})
-        self.assertEqual((parser["env"]["auto_install"], parser["env"]["report_to_hub"]), ("1", "1"),
+        settings = self._settings()
+        self.assertEqual(set(settings), {setting.name for setting in utils.default_settings.DEFAULT_SETTINGS})
+        self.assertEqual((settings["auto_install"], settings["report_to_hub"]), ("1", "1"),
                          "The environment overrides the settings, but does not change them.")
+
+    def test_the_settings_file_can_be_created_before_the_first_start(self):
+        """
+        So the user can change the settings before the app runs with them.
+        """
+        path = os.path.join(self.root, config.SETTINGS_FILENAME)
+        os.remove(path)
+
+        result = self._run(os.path.join("src", "create_settings.py"), folder=".")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(path, result.stdout)
+        self.assertEqual(dict(self._settings()),
+                         {setting.name: setting.default for setting in utils.default_settings.DEFAULT_SETTINGS})
+
+        with open(path, encoding="utf-8") as file:
+            content = file.read()
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(content.replace("api_port = 8181", "api_port = 9001"))
+        self._main("--about", AUTO_INSTALL="0", REPORT_TO_HUB="0")
+
+        settings = self._settings()
+        self.assertEqual((settings["api_port"], settings["auto_install"]), ("9001", "1"))
+        self.assertEqual(len(settings["local_admin_password"]), 16, "This is still the first start.")
+
+    def test_an_existing_settings_file_is_not_created_again(self):
+        """
+        The install scripts may be run again at any time.
+        """
+        with open(os.path.join(self.root, config.SETTINGS_FILENAME), encoding="utf-8") as file:
+            content = file.read()
+
+        result = self._run(os.path.join("src", "create_settings.py"), folder=".")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with open(os.path.join(self.root, config.SETTINGS_FILENAME), encoding="utf-8") as file:
+            self.assertEqual(file.read(), content)
 
     def test_a_configuration_file_which_does_not_exist_fails_the_start(self):
         result = self._main("--run", "missing.yml")

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Installs Collectu Core: creates the virtual environment 'venv' in the root directory and installs
-# the requirements into it. It can be run again at any time, e.g. to repair an installation.
+# Installs Collectu Core: creates the virtual environment 'venv' in the root directory, installs the
+# requirements into it and creates the settings file. It can be run again at any time, e.g. to repair an
+# installation. An existing settings file is left as it is.
 set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/common.sh"
 
@@ -31,4 +32,6 @@ echo "Installing the requirements..."
 "$PYTHON" -m pip install --upgrade pip || echo "Could not update pip. Continuing with the installed version."
 "$PYTHON" -m pip install -r src/requirements.txt
 
-echo "Installation successfully finished. Start the application with start_local.sh."
+"$PYTHON" src/create_settings.py
+
+echo "Installation successfully finished. Adjust settings.ini if needed, and start the application with start_local.sh."

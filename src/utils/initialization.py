@@ -219,7 +219,7 @@ def _read_settings_file(path: str) -> ConfigParser:
     return parser
 
 
-def _complete_settings_file(path: str) -> ConfigParser:
+def complete_settings_file(path: str) -> ConfigParser:
     """
     Read the settings file, and add the settings it lacks with their defaults: all of them on the first start, and
     after an update the ones the new version brought. What the file has is not changed. A setting which permits
@@ -262,7 +262,7 @@ def load_and_process_settings_file() -> bool:
     """
     try:
         settings_path = "../" + config.SETTINGS_FILENAME
-        parser = _complete_settings_file(settings_path)
+        parser = complete_settings_file(settings_path)
 
         updated: bool = False
         """Indicates if the config was updated e.g. when auto-generating a local_admin_password."""

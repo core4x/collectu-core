@@ -1,9 +1,9 @@
 """
 The settings of the app, with the values a new installation starts with.
 
-The settings file itself is not part of the repository, but the installation's own: it is created from these settings on
-the first start, and every start adds the ones it lacks (see utils/initialization.py). So a setting a new version brings
-is added here - and to the table of margo/generate.py.
+The settings file itself is not part of the repository, but the installation's own: it is created from these settings by
+the installation (create_settings.py) or on the first start, and every start adds the ones it lacks (see
+utils/initialization.py). So a setting a new version brings is added here - and to the table of margo/generate.py.
 """
 from typing import NamedTuple
 

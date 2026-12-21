@@ -2,7 +2,7 @@
 
 | Script                       | What it does                                                                    |
 |------------------------------|---------------------------------------------------------------------------------|
-| `install_local.sh`           | Creates the virtual environment `venv` and installs the requirements.           |
+| `install_local.sh`           | Creates `venv`, installs the requirements and creates `settings.ini`.           |
 | `start_local.sh`             | Starts the app in the terminal and starts it again when it crashes.             |
 | `start_local_background.sh`  | Starts the app in the background. It keeps running when the terminal is closed. |
 | `stop_local_background.sh`   | Stops the app started in the background.                                        |

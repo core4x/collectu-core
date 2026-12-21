@@ -1,6 +1,7 @@
 @echo off
-rem Installs Collectu Core: creates the virtual environment 'venv' in the root directory and installs
-rem the requirements into it. It can be run again at any time, e.g. to repair an installation.
+rem Installs Collectu Core: creates the virtual environment 'venv' in the root directory, installs the
+rem requirements into it and creates the settings file. It can be run again at any time, e.g. to repair an
+rem installation. An existing settings file is left as it is.
 setlocal
 title Collectu Core - Installation
 
@@ -38,8 +39,10 @@ rem which is what lets several Windows users share one installation.
 "venv\Scripts\python.exe" -m pip install --upgrade pip || echo Could not update pip. Continuing with the installed version.
 "venv\Scripts\python.exe" -m pip install -r "src\requirements.txt" || goto failed
 
+"venv\Scripts\python.exe" "src\create_settings.py" || goto failed
+
 echo.
-echo Installation successfully finished. Start the application with start_local.bat.
+echo Installation successfully finished. Adjust settings.ini if needed, and start the application with start_local.bat.
 popd
 pause
 exit /b 0
