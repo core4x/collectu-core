@@ -22,6 +22,7 @@ import metrics
 import models
 import utils.updater
 import utils.hierarchy
+import utils.initialization
 import utils.logging
 import utils.security
 import utils.resilient_session
@@ -222,7 +223,7 @@ def start(pipeline: "Pipeline"):
     # Instantiate the db worker and load all existing entries of the db into data.mothership_data.
     DatabaseWorker()
 
-    if bool(int(os.environ.get('REPORT_TO_HUB', '1'))) and os.environ.get('HUB_API_ACCESS_TOKEN', None):
+    if utils.initialization.reports_to_hub() and os.environ.get('HUB_API_ACCESS_TOKEN', None):
         logger.info(f"Started mothership communication to {config.HUB_APP_ADDRESS}.")
         Thread(target=_report_hub,
                args=(pipeline,),
@@ -233,7 +234,7 @@ def start(pipeline: "Pipeline"):
                args=(pipeline,),
                daemon=True,
                name="Mothership_Hub_Request_Worker").start()
-    elif bool(int(os.environ.get('REPORT_TO_HUB', '1'))) and not os.environ.get('HUB_API_ACCESS_TOKEN', None):
+    elif utils.initialization.reports_to_hub():
         logger.error("REPORT_TO_HUB is enabled, but no valid HUB_API_ACCESS_TOKEN is set. "
                      "Please create and provide a valid api access token.")
 

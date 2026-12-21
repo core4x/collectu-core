@@ -639,6 +639,15 @@ class TestStart(GlobalStateTestCase):
             utils.mothership_interface.start(self.pipeline)
         self.assertEqual(self._threads(), [])
 
+    def test_the_hub_is_not_reported_to_if_it_is_turned_off(self):
+        os.environ["HUB_API_ACCESS_TOKEN"] = "the-apps-own-token"
+        for value in ("0", "false"):
+            with self.subTest(value=value):
+                os.environ["REPORT_TO_HUB"] = value
+                with self.assertNoLogs(utils.mothership_interface.logger, level="ERROR"):
+                    utils.mothership_interface.start(self.pipeline)
+                self.assertEqual(self._threads(), [])
+
     def test_every_mothership_is_reported_to(self):
         os.environ["MOTHERSHIPS"] = json.dumps(["http://a:8181", "http://b:8181"])
         utils.mothership_interface.start(self.pipeline)

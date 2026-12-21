@@ -174,6 +174,24 @@ def check_installed_app_packages():
                                 .format(required_package_str))
 
 
+def reports_to_hub() -> bool:
+    """
+    The setting REPORT_TO_HUB: whether this app reports to the hub and takes tasks from it. If not, it does not contact
+    the hub on its own at all.
+
+    :returns: False if the setting turns it off (0, false, no or off). It is on by default.
+    """
+    return os.environ.get("REPORT_TO_HUB", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def needs_hub_username() -> bool:
+    """
+    :returns: Whether the hub has to be asked whom the api access token belongs to: the app reports to the hub, has a
+        token, and does not know the username yet.
+    """
+    return bool(reports_to_hub() and os.environ.get("HUB_API_ACCESS_TOKEN") and not os.environ.get("HUB_USERNAME"))
+
+
 def _write_settings_file(path: str, parser: ConfigParser):
     """
     Write the settings back into the settings file. If that fails, the existing file is kept.
@@ -285,9 +303,7 @@ def load_and_process_settings_file() -> bool:
         except Exception as e:
             logger.error("Something went wrong loading API access token: {0}".format(str(e)), exc_info=config.EXC_INFO)
 
-        if (os.environ.get("HUB_API_ACCESS_TOKEN", False) and
-                os.environ.get("REPORT_TO_HUB", False) and
-                not os.environ.get("HUB_USERNAME", False)):
+        if needs_hub_username():
             # Third party imports.
             try:
                 import requests

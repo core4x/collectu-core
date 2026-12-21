@@ -135,6 +135,35 @@ class _Session:
         return types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: self._answer)
 
 
+class TestReportingToTheHub(GlobalStateTestCase):
+    """
+    REPORT_TO_HUB decides whether the app contacts the hub on its own at all.
+    """
+
+    def setUp(self):
+        super().setUp()
+        for variable in ("REPORT_TO_HUB", "HUB_API_ACCESS_TOKEN", "HUB_USERNAME"):
+            os.environ.pop(variable, None)
+
+    def test_the_setting_turns_reporting_on_and_off(self):
+        for value, expected in (("1", True), ("0", False), ("true", True), ("False", False), (" off ", False),
+                                ("no", False), ("", True)):
+            with self.subTest(value=value):
+                os.environ["REPORT_TO_HUB"] = value
+                self.assertIs(utils.initialization.reports_to_hub(), expected)
+
+    def test_reporting_is_on_unless_it_is_turned_off(self):
+        self.assertIs(utils.initialization.reports_to_hub(), True)
+
+    def test_the_username_is_asked_for_with_a_token_as_long_as_it_is_unknown(self):
+        for settings, expected in (({}, False),
+                                   ({"HUB_API_ACCESS_TOKEN": "token"}, True),
+                                   ({"HUB_API_ACCESS_TOKEN": "token", "HUB_USERNAME": "acme"}, False),
+                                   ({"HUB_API_ACCESS_TOKEN": "token", "REPORT_TO_HUB": "0"}, False)):
+            with self.subTest(settings=settings), mock.patch.dict(os.environ, settings):
+                self.assertIs(utils.initialization.needs_hub_username(), expected)
+
+
 class TestSettingsFile(GlobalStateTestCase):
     """
     load_and_process_settings_file: the settings file fills the environment, unless a variable is set already, and
@@ -153,7 +182,7 @@ class TestSettingsFile(GlobalStateTestCase):
             os.environ.pop(variable, None)
 
     def _write_settings(self, **values: str):
-        values = {"local_admin_password": "secret", "app_description": "press-3", **values}
+        values = {"local_admin_password": "secret", "app_description": "press-3", "report_to_hub": "0", **values}
         with open(os.path.join(self.root, config.SETTINGS_FILENAME), "w", encoding="utf-8") as file:
             file.write("[env]\n" + "".join(f"{key} = {value}\n" for key, value in values.items()))
 
@@ -320,6 +349,17 @@ class TestSettingsFile(GlobalStateTestCase):
         self.assertEqual(session.headers, {"Authorization": "Bearer the-apps-own-token"})
         self.assertEqual(os.environ["HUB_USERNAME"], "acme")
         self.assertEqual(os.environ["HIERARCHY_PATH"], "acme/press-3", "The enterprise is known from now on.")
+
+    def test_the_hub_is_not_asked_by_an_app_which_does_not_report_to_it(self):
+        self._write_settings(report_to_hub="0")
+        os.environ["HUB_API_ACCESS_TOKEN"] = "the-apps-own-token"
+
+        with mock.patch.object(utils.resilient_session, "create_resilient_session",
+                               return_value=_Session({"username": "acme"})) as create_session:
+            utils.initialization.load_and_process_settings_file()
+
+        create_session.assert_not_called()
+        self.assertNotIn("HUB_USERNAME", os.environ)
 
     def test_an_invalid_token_is_reported_and_the_rest_goes_on(self):
         self._write_settings(report_to_hub="1", api_port="8181")
