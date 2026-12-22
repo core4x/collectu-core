@@ -327,13 +327,13 @@ class TestEnvironmentVariables(unittest.TestCase):
 
     def test_a_reference_to_another_module_is_left_as_it_is(self):
         """
-        Only environment variables are resolved here. The data of other modules is resolved by the module, with _dyn.
+        Only environment variables are resolved here. The data of other modules is resolved by the module, with dyn_parameter.
         """
         self.assertEqual(_module(host="${other.host}").host, "${other.host}")
 
     def test_a_dynamic_parameter_is_left_to_the_module(self):
         """
-        Its value can depend on the data object being processed, so the module resolves it itself, with _dyn.
+        Its value can depend on the data object being processed, so the module resolves it itself, with dyn_parameter.
         """
         self.assertEqual(_module(topic="${env.COLLECTU_TEST_HOST}").topic, "${env.COLLECTU_TEST_HOST}")
 

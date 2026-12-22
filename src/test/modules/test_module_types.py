@@ -338,7 +338,7 @@ class TestProcessorModule(GlobalStateTestCase):
             def _run(self, data: models.Data) -> models.Data:
                 self.running.set()
                 self.proceed.wait(TIMEOUT)
-                self.received.append(self._dyn("${local.value}"))
+                self.received.append(self.dyn_value("${local.value}"))
                 return data
 
         processor = self._processor(Resolving, thread_safe=True)
@@ -372,7 +372,7 @@ class TestProcessorModule(GlobalStateTestCase):
 
             def _run(self, data: models.Data) -> None:
                 self.both.wait(TIMEOUT)
-                self.received.append((data.fields["value"], self._dyn("${local.value}", "int")))
+                self.received.append((data.fields["value"], self.dyn_value("${local.value}", int)))
 
         self._assert_local_variables_are_those_of_the_own_data_object(Resolving)
 
@@ -384,7 +384,7 @@ class TestProcessorModule(GlobalStateTestCase):
                 self.started_runs += 1
                 while self.started_runs < 2:
                     await asyncio.sleep(0.001)
-                self.received.append((data.fields["value"], self._dyn("${local.value}", "int")))
+                self.received.append((data.fields["value"], self.dyn_value("${local.value}", int)))
 
         self._assert_local_variables_are_those_of_the_own_data_object(Resolving)
 
@@ -393,7 +393,7 @@ class TestProcessorModule(GlobalStateTestCase):
             def _run(self, data: models.Data) -> None:
                 for value in (10, 20):
                     self.current_input_data = _data(value)
-                    self.received.append(self._dyn("${local.value}", "int"))
+                    self.received.append(self.dyn_value("${local.value}", int))
 
         processor = self._processor(Splitting)
         processor.run(_data(1))
@@ -408,7 +408,7 @@ class TestProcessorModule(GlobalStateTestCase):
         processor.run(_data(1, measurement="temperature"))
         processor.run(_data(2, measurement="pressure"))
         self.assertTrue(_handled("processor", 2))
-        self.assertEqual(processor._dyn("${local.measurement}"), "pressure")
+        self.assertEqual(processor.dyn_value("${local.measurement}"), "pressure")
 
     def test_a_buffer_module_does_not_see_the_data_object_of_the_module_it_buffers_for(self):
         """

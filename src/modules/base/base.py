@@ -13,9 +13,9 @@ import threading
 from typing import Any, Optional, TYPE_CHECKING
 from collections.abc import Awaitable, Callable, Coroutine
 import copy
-import ast
 import contextvars
 import dataclasses
+import re
 import time
 
 # Internal imports.
@@ -27,6 +27,7 @@ import utils.plugin_interface
 from metrics import Flow, current_flow, metrics_registry
 from modules.base.card import CARD_TYPES, Card, CardSettings, check_added_type
 from modules.base.inbox import STOP_FLUSH_SHARE, Delivery, Inbox, QueueMonitor
+from models.validations import shortened
 from utils.logging import describe_configuration
 if TYPE_CHECKING:
     from pipeline import Pipeline
@@ -50,6 +51,10 @@ start routine. A context variable is copied along with every call onto an event 
 How the pipeline tells that a change of it comes from a module (e.g. one adding and removing modules), and refuses it
 once that module was stopped - see `Pipeline._refuse_stopped_caller`.
 """
+
+
+_VARIABLE = re.compile(r"\$\{([^}]*)\}")
+"""A dynamic variable in a text (e.g. `${module_id.key}`), with what is between its markers as the first group."""
 
 
 class DynamicVariableException(Exception):
@@ -710,183 +715,114 @@ class AbstractModule(ABC):
                                   .format(describe_module(module_id, self.pipeline), str(e)),
                                   exc_info=config.EXC_INFO)
 
-    def _dyn(self, input_data: Any, data_type: list[str] | str | None = None) -> Any:
+    def dyn_parameter(self, name: str, of: Any = None) -> Any:
         """
-        This method receives an input value and replaces all dynamic variables e.g. '${module_id.key}'
-        with the current value of the linked module.
-        All attributes of a variable possibly containing variables have to be given to this function before applied.
+        A parameter of the configuration with its dynamic variables (e.g. `${module_id.key}`) replaced by their current
+        values, in the type its field declares: a `str` is always a text, also the part number '12E5', and an `int`
+        always a number.
 
-        !CAUTION: we can not guarantee that the data type fits the one defined for the field!
-        However, you can try to convert to one of the given data types.
-        If a conversion is not possible, we will raise a DynamicVariableException.
-        But if more than one dynamic variable was in the input_string, we also return a string.
+        Read a dynamic parameter with this method each time it is needed, and never from `self.configuration`, where it
+        still names its variables.
 
-        If the replacement of the dynamic variable went wrong (e.g. because of a missing value or wrong data type),
-        an DynamicVariableException is raised.
+        A parameter without a value (None) stays without one. A parameter taking text among other types (e.g.
+        `Union[str, float]`) or any type (`Any`) keeps the type of the variable's value, and a text is read as the
+        literal it says ('5' as 5) if the field takes one.
 
-        :param input_data: The input data possibly containing dynamic variables.
-        :param data_type: The data type we try the dynamic variable. Can be list, dict, str, int, float, or bool.
-        :returns: The input with the dynamic variables replaced by the actual value.
+        :param name: The name of the parameter.
+        :param of: The nested configuration the parameter belongs to, e.g. one entry of a list of thresholds. The
+                   configuration of the module if not given.
+        :returns: The value of the parameter.
+        :raises DynamicVariableException: If a variable has no value, or one which does not fit the type of the field.
         """
+        configuration = self.configuration if of is None else of
         try:
-            available_data_types = {"str": str, "bool": bool, "float": float, "int": int, "list": list, "dict": dict}
-            """A dictionary containing all available data types for conversion."""
+            return self.dyn_value(getattr(configuration, name), configuration.__dataclass_fields__[name].type)
+        except DynamicVariableException as e:
+            raise DynamicVariableException(f"Could not read the parameter '{name}'. {e}") from e
 
-            # To be safe, we make the input_string a string.
-            input_string = str(input_data)
+    def dyn_value(self, value: Any, data_type: Any = Any) -> Any:
+        """
+        A value which is no parameter of its own - e.g. an entry of a dict - with its dynamic variables replaced by
+        their current values. A parameter is read with `dyn_parameter`, which knows its type.
 
-            # Convert to list.
-            if data_type is None:
-                data_type = []
-            if not isinstance(data_type, list):
-                data_type = [data_type]
-            # Make every entry a lowered string.
-            converted_data_types: list[type] = []
-            for item in data_type:
-                key = str(item).lower()
-
-                if key not in available_data_types:
-                    raise DynamicVariableException(
-                        f"Unknown data type {item}. "
-                        f"Allowed types are: {', '.join(available_data_types)}."
-                    )
-
-                converted_data_types.append(available_data_types[key])
-
-            extracted_variables: list[str] = []
-            """The extracted dynamic variables as str, without the markers (e.g. 'REST_Test.[0]')."""
-
-            def _extract_variables(input_string_temp: str):
-                """
-                Recursively search for variables in string.
-                """
-                start = input_string_temp.find("${")
-                if start != -1:
-                    end = input_string_temp[start:].find("}")
-                    if end != -1:
-                        end = start + end
-                else:
-                    # No end found.
-                    return
-
-                # Check if the markers were found in the string.
-                if start != -1 and end != -1 and start < end:
-                    result = input_string_temp[start + len("${"):end]
-                elif start != -1 and end == -1:
-                    raise DynamicVariableException("Found an incomplete marker in '{0}'.".format(input_string))
-                else:
-                    # If there are no more markers, we leave this function.
-                    return
-
-                extracted_variables.append(result)
-                new_input_string = input_string_temp.replace("${" + result + "}", '')
-                # Recursively call this function until there are no more dynamic variables.
-                _extract_variables(new_input_string)
-
-            # Make input to string to be safe and extract dynamic variables if there are.
-            _extract_variables(str(input_string))
-
-            processed_input_string = input_string
-            if extracted_variables:
-                for variable_text in extracted_variables:
-                    module_id = variable_text.split('.', 1)[0]
-                    key = variable_text.split('.', 1)[1]
-                    if module_id == "local":
-                        if getattr(self, "current_input_data", None) is not None:
-                            data = self.current_input_data
-                            # Check if the key is 'measurement'.
-                            if key.lower() == "measurement":
-                                value = data.measurement
-                            elif key.lower() == "time":
-                                value = data.time
-                            else:
-                                # Check if the key is in the fields dict.
-                                value = data.fields.get(key, None)
-                                if value is None:
-                                    # If it was not in the fields dict, we check if the key is in the tags dict.
-                                    value = data.tags.get(key, None)
-                                if value is None:
-                                    raise DynamicVariableException("Could not replace dynamic variable '{0}'. "
-                                                                   "Could not find key '{1}' in fields or tags."
-                                                                   .format(input_string, key))
-                        else:
-                            raise DynamicVariableException("Could not replace dynamic variable '{0}'. "
-                                                           "Referenced module has no latest data. "
-                                                           "Only tag, output, and processor modules support 'local'."
-                                                           .format(input_string))
-                    elif module_id == "env":
-                        value = os.getenv(key, None)
-                        if value is None:
-                            raise DynamicVariableException("Could not replace dynamic variable '{0}'. "
-                                                           "Could not find key '{1}' in environment variables."
-                                                           .format(input_string, key))
-                    else:
-                        referenced = self.pipeline.modules.get(module_id) if self.pipeline is not None else None
-                        if referenced is not None:
-                            if referenced.last_data is not None:
-                                data = referenced.last_data
-                                # Check if the key is in the fields dict.
-                                value = data.fields.get(key, None)
-                                if value is None:
-                                    # If it was not in the fields dict, we check if the key is in the tags dict.
-                                    value = data.tags.get(key, None)
-                                if value is None:
-                                    raise DynamicVariableException("Could not replace dynamic variable '{0}'. "
-                                                                   "Could not find key '{1}' in fields or tags."
-                                                                   .format(input_string, key))
-                            else:
-                                raise DynamicVariableException("Could not replace dynamic variable '{0}'. "
-                                                               "Referenced module has no latest data."
-                                                               .format(input_string))
-                        else:
-                            raise DynamicVariableException("Could not replace dynamic variable '{0}'. "
-                                                           "Could not find module with the id '{1}'."
-                                                           .format(input_string, module_id))
-
-                    # Replace the input with the value.
-                    if input_string == "${" + variable_text + "}":
-                        # If the input is only the dynamic variable, we keep the data type of the value.
-                        # Starting with '${' and ending with '}' is not enough: e.g. a template like
-                        # '${local.prompt} ... {% endfor %}' would be replaced by the value alone.
-                        processed_input_string = value
-                    else:
-                        # We have to convert it to a string.
-                        processed_input_string = processed_input_string.replace(
-                            "${" + variable_text + "}", str(value))
-
-            def _literal(value: Any) -> Any:
-                """
-                A text written as a Python literal - a list, a dict, a number - as that literal, anything else as it is.
-                """
-                try:
-                    return ast.literal_eval(value)
-                except Exception:
-                    return value
-
-            if not converted_data_types:
-                return _literal(processed_input_string)
-
-            # Try to convert to the given data types, in their order. A text asked for as a text stays as it is, e.g.
-            # the part number '12E5', which is a number if read as a literal.
-            for defined_data_type in converted_data_types:
-                value = processed_input_string
-                if defined_data_type is not str and isinstance(value, str):
-                    value = _literal(value)
-                try:
-                    if defined_data_type == list:
-                        return value if isinstance(value, list) else [value]
-                    return defined_data_type(value)
-                except Exception:
-                    continue
-            raise DynamicVariableException(
-                f"Could not convert dynamic variable '{processed_input_string}' "
-                f"to one of the given data types: {', '.join(str(x) for x in data_type)}.")
-        except DynamicVariableException:
-            raise
+        :param value: The value. The variables in the entries of a dict or a list are replaced as well.
+        :param data_type: The type of the result, written as the type of a parameter (e.g. `str` or `list[int]`).
+                          Without one, the value of a variable keeps its type and a text is read as the literal it says:
+                          '5' is the number 5, '[1, 2]' a list and 'hello' a text.
+        :returns: The value.
+        :raises DynamicVariableException: If a variable has no value, or one which does not fit the type.
+        """
+        if value is None:
+            return None
+        # Imported here, so importing the modules does not import pydantic (see models.validations.validate_module).
+        from models.field_types import convert_resolved
+        resolved = self._replace_variables(value)
+        try:
+            return convert_resolved(data_type, resolved)
         except Exception as e:
-            raise DynamicVariableException("Something unexpected went wrong while trying to "
-                                           "replace dynamic variable '{0}': {1}"
-                                           .format(input_string, str(e)))
+            raise DynamicVariableException(f"The value '{shortened(resolved)}' of '{shortened(value)}' is not of the "
+                                           f"type {data_type}.") from e
+
+    def _replace_variables(self, value: Any) -> Any:
+        """
+        :param value: A text, or a dict or list whose entries can be texts. Any other value is returned as it is.
+        :returns: The value with its variables replaced. A text which is a single variable is the value of the variable,
+                  whatever type it has. What a variable holds is never searched for variables itself: whoever sends the
+                  data could read the environment variables otherwise.
+        """
+        if isinstance(value, dict):
+            # The key of a field, a header, ... is a text, also if the value of the variable naming it is a number.
+            return {str(self._replace_variables(key)) if isinstance(key, str) else key: self._replace_variables(entry)
+                    for key, entry in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._replace_variables(entry) for entry in value]
+        if not isinstance(value, str) or "${" not in value:
+            return value
+        single = _VARIABLE.fullmatch(value)
+        if single:
+            return self._value_of(single.group(1), value)
+        if "${" in _VARIABLE.sub("", value):
+            raise DynamicVariableException(f"Found an incomplete marker in '{shortened(value)}'.")
+        return _VARIABLE.sub(lambda match: str(self._value_of(match.group(1), value)), value)
+
+    def _value_of(self, variable: str, text: str) -> Any:
+        """
+        :param variable: A dynamic variable without its markers: 'env.<name>', 'local.<key>' or '<module id>.<key>'.
+        :param text: The text naming it, for the error message.
+        :returns: Its current value.
+        :raises DynamicVariableException: If it has none.
+        """
+        problem = f"Could not replace dynamic variable '{shortened(text)}'."
+        source, dot, key = variable.partition(".")
+        if not dot:
+            raise DynamicVariableException(f"{problem} '${{{variable}}}' names no module and key, separated by a dot.")
+        if source == "env":
+            value = os.getenv(key)
+            if value is None:
+                raise DynamicVariableException(f"{problem} Could not find key '{key}' in environment variables.")
+            return value
+        if source == "local":
+            data = getattr(self, "current_input_data", None)
+            if data is None:
+                raise DynamicVariableException(f"{problem} Referenced module has no latest data. "
+                                               f"Only tag, output, and processor modules support 'local'.")
+            if key.lower() == "measurement":
+                return data.measurement
+            if key.lower() == "time":
+                return data.time
+        else:
+            referenced = self.pipeline.modules.get(source) if self.pipeline is not None else None
+            if referenced is None:
+                raise DynamicVariableException(f"{problem} Could not find module with the id '{source}'.")
+            data = referenced.last_data
+            if data is None:
+                raise DynamicVariableException(f"{problem} Referenced module has no latest data.")
+        value = data.fields.get(key)
+        if value is None:
+            value = data.tags.get(key)
+        if value is None:
+            raise DynamicVariableException(f"{problem} Could not find key '{key}' in fields or tags.")
+        return value
 
 
 class AbstractReceivingModule(AbstractModule):
@@ -1108,8 +1044,8 @@ class AbstractReceivingModule(AbstractModule):
     @property
     def current_input_data(self) -> Optional[models.Data]:
         """
-        The data object being processed, which `_dyn` takes the values of local variables (`${local.<key>}`) from. Each
-        thread processing one (in _run, also an async one) has its own. On any other thread, e.g. one the module started
+        The data object being processed, which `dyn_parameter` takes the values of local variables (`${local.<key>}`)
+        from. Each thread processing one (in _run, also an async one) has its own. On any other thread, e.g. one the module started
         itself, it is the last one the module took on.
 
         A module may set it, e.g. to resolve local variables against each of several data objects it creates in _run.

@@ -65,11 +65,11 @@ def _field(key, value, **flags) -> types.SimpleNamespace:
 
 
 def _user_input(fields, **configuration) -> types.SimpleNamespace:
-    """A user input module as the masks read it: its configuration, and a `_dyn` that hands back what it is given."""
+    """A user input module as the masks read it: its configuration, and parameters without dynamic variables."""
     return types.SimpleNamespace(
         configuration=types.SimpleNamespace(module_name="inputs.general.user_input_1.variable", fields=fields,
                                             **configuration),
-        _dyn=lambda input_data, data_type=None: input_data)
+        dyn_parameter=lambda name, of: getattr(of, name))
 
 
 @unittest.skipUnless(api_available, "The interface submodule or FastAPI is not available.")

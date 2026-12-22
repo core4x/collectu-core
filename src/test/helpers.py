@@ -228,7 +228,7 @@ class ClientTag(AbstractTagModule):
             default="host")
 
     def _run(self) -> dict[str, Any]:
-        return {self._dyn(self.configuration.key, "str"): self.input_module_instance.connection["host"]}
+        return {self.dyn_parameter("key"): self.input_module_instance.connection["host"]}
 
 
 class Source(AbstractVariableModule):
@@ -268,7 +268,7 @@ class Multiplier(AbstractProcessorModule):
             default=2)
 
     def _run(self, data: models.Data) -> models.Data:
-        data.fields["value"] = data.fields["value"] * self._dyn(self.configuration.factor, "int")
+        data.fields["value"] = data.fields["value"] * self.dyn_parameter("factor")
         return data
 
 

@@ -767,7 +767,7 @@ class _AsyncClientTag(ClientTag):
     """
 
     async def _run(self) -> dict[str, Any]:
-        return {self._dyn(self.configuration.key, "str"): await self.input_module_instance.read_host()}
+        return {self.dyn_parameter("key"): await self.input_module_instance.read_host()}
 
 
 class TestAsyncModules(AppTestCase):
