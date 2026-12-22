@@ -69,6 +69,31 @@ class AbstractInputModule(AbstractModule):
             current_flow.reset(token)
 
 
+def _changes(read: Iterable[models.Data], previous: list[tuple]) -> Iterator[models.Data]:
+    """
+    Leaves out the data objects which are the same as in the reading before. Each is compared to the one at the same
+    position: the measurement, the fields and the tags, but not the time, which is another one with every reading unless
+    the module sets it. One which was added is a change, whatever its values are. A reading without any data object
+    changes nothing.
+
+    :param read: The data objects of this reading.
+    :param previous: What was read before, empty at first. A data object is noted here once the next one is requested,
+                     so one which could not be forwarded still counts as a change with the next reading.
+    :returns: The data objects which changed, one by one.
+    """
+    count = 0
+    for count, data in enumerate(read, start=1):
+        current = (data.measurement, data.fields, data.tags)
+        if previous[count - 1:count] == [current]:
+            continue
+        # Copied, since the module may change and return the same objects again.
+        current = copy.deepcopy(current)
+        yield data
+        previous[count - 1:count] = [current]
+    if count:
+        del previous[count:]
+
+
 class AbstractVariableModule(AbstractModule):
     """
     !!!The derived child class has to be named 'VariableModule'!!!
@@ -90,9 +115,6 @@ class AbstractVariableModule(AbstractModule):
     :param configuration: The configuration object of the variable module.
     :param input_module_instance: The instance of the parent input module if it exists.
     """
-
-    detects_changes: bool = False
-    """Does _run itself return only what changed, if `only_forward_on_change` is true? See start."""
 
     @dataclass
     class Configuration(models.VariableModule):
@@ -139,9 +161,8 @@ class AbstractVariableModule(AbstractModule):
         Reads the source with _run and forwards what it returns: every `interval` seconds until the module is stopped,
         or once if the module has no parameter `interval` or it is 0. The time reading takes is part of the interval.
 
-        If the module has a parameter `only_forward_on_change` and it is true, what was read is only forwarded if its
-        fields differ from those read before. A module which knows better what changed, e.g. the rows of a table which
-        are new, sets `detects_changes` and returns only that.
+        If the module has a parameter `only_forward_on_change` and it is true, only the data objects which changed are
+        forwarded (see _changes), so _run always returns everything it read.
 
         An error is logged, and the source is read again after the interval.
 
@@ -153,8 +174,8 @@ class AbstractVariableModule(AbstractModule):
             # The module is told about new data.
             return
         interval = getattr(self.configuration, "interval", 0)
-        only_changes = getattr(self.configuration, "only_forward_on_change", False) and not self.detects_changes
-        previous: list[dict[str, Any]] | None = None
+        only_changes = getattr(self.configuration, "only_forward_on_change", False)
+        previous: list[tuple] = []
         overdue = False
         # This method does not return until the module is stopped, so it reports the readiness itself.
         self.started.set()
@@ -164,13 +185,7 @@ class AbstractVariableModule(AbstractModule):
             try:
                 read = self._read_source()
                 if only_changes:
-                    read = list(read)
-                    fields = [data.fields for data in read]
-                    if not fields or fields == previous:
-                        read = []
-                    else:
-                        # Copied, since the module may change and return the same objects again.
-                        previous = copy.deepcopy(fields)
+                    read = _changes(read, previous)
                 for data in read:
                     if not self.active:
                         return

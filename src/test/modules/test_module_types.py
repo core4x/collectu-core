@@ -601,14 +601,61 @@ class TestPollingVariableModule(GlobalStateTestCase):
         self.assertTrue(wait_for(lambda: len(variable.reads) > 8))
         self.assertEqual(self._fields(), [{"speed": 1}, {"speed": 2}, {"speed": 1}])
 
-    def test_several_data_objects_are_forwarded_again_if_one_of_them_changed(self):
-        def rows(*values):
-            return lambda: (_data(value) for value in values)
-
-        variable = self._variable(rows(1, 2), rows(1, 2), rows(1, 3), interval=0.01, only_forward_on_change=True)
+    def _changes(self, *readings) -> list:
+        """
+        :param readings: What each reading returns, a list of data objects each.
+        :returns: The data objects forwarded if only changes are.
+        """
+        variable = self._variable(*[(lambda reading=reading: iter(reading)) for reading in readings], interval=0.01,
+                                  only_forward_on_change=True)
         self._start(variable)
-        self.assertTrue(wait_for(lambda: len(variable.reads) > 4))
-        self.assertEqual([fields["value"] for fields in self._fields()], [1, 2, 1, 3])
+        self.assertTrue(wait_for(lambda: len(variable.reads) > len(readings) + 1))
+        return self.forwarded.items
+
+    def _values(self, *readings) -> list:
+        """The same with a value for each data object."""
+        return [data.fields["value"] for data in self._changes(*[[_data(value) for value in reading]
+                                                                 for reading in readings])]
+
+    def test_only_the_changed_ones_of_several_data_objects_are_forwarded(self):
+        self.assertEqual(self._values([1, 2, 3], [1, 2, 3], [1, 5, 3]), [1, 2, 3, 5])
+
+    def test_an_added_data_object_is_a_change_whatever_its_values_are(self):
+        self.assertEqual(self._values([1], [1, 1], [1, 1, 1]), [1, 1, 1])
+
+    def test_a_data_object_which_was_gone_is_forwarded_again(self):
+        self.assertEqual(self._values([1, 2], [1], [1, 2]), [1, 2, 2])
+
+    def test_a_reading_without_data_is_no_change(self):
+        self.assertEqual(self._values([1, 2], [], [1, 2], [1, 3]), [1, 2, 3])
+
+    def test_another_tag_or_measurement_is_a_change_and_another_time_is_not(self):
+        def data(**values):
+            return models.Data(**{"measurement": "machine", "fields": {"value": 1}, **values})
+
+        first, tagged, renamed = data(), data(tags={"tool": 2}), data(tags={"tool": 2}, measurement="other")
+        self.assertEqual(self._changes([first], [data()], [tagged], [renamed]), [first, tagged, renamed])
+
+    def test_a_change_which_was_not_forwarded_is_forwarded_with_the_next_reading(self):
+        def failing():
+            yield _data(1)
+            raise ConnectionError("The machine does not answer.")
+
+        variable = self._variable(failing, lambda: iter([_data(1), _data(2)]), interval=0.01,
+                                  only_forward_on_change=True)
+        with self.assertLogs(variable.logger, level="ERROR"):
+            self._start(variable)
+            self.assertTrue(wait_for(lambda: len(variable.reads) > 3))
+        self.assertEqual([fields["value"] for fields in self._fields()], [1, 2])
+
+    def test_a_change_is_forwarded_before_the_next_data_object_is_requested(self):
+        def rows():
+            yield _data(1)
+            self.assertEqual(len(self.forwarded.items), 1, "The first one waited for the second one.")
+            yield _data(2)
+
+        self._variable(rows, only_forward_on_change=True).start()
+        self.assertEqual([fields["value"] for fields in self._fields()], [1, 2])
 
     def test_a_change_within_the_same_dict_is_a_change(self):
         class Counting(_Polling):
@@ -621,17 +668,6 @@ class TestPollingVariableModule(GlobalStateTestCase):
         variable = self._variable(cls=Counting, interval=0.01, only_forward_on_change=True)
         self._start(variable)
         self.assertTrue(self.forwarded.wait_for(3))
-
-    def test_a_module_may_detect_its_changes_itself(self):
-        # Each of the readings is a new row, although it has the same values as the one before.
-        class Rows(_Polling):
-            detects_changes = True
-
-        variable = self._variable({"speed": 1}, {"speed": 1}, None, cls=Rows, interval=0.01,
-                                  only_forward_on_change=True)
-        self._start(variable)
-        self.assertTrue(wait_for(lambda: len(variable.reads) > 4))
-        self.assertEqual(self._fields(), [{"speed": 1}, {"speed": 1}])
 
     def test_a_module_may_have_a_read_method_of_its_own(self):
         class Reading(_Polling):
