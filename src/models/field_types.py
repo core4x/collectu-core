@@ -20,13 +20,10 @@ import pydantic
 from pydantic_core import core_schema
 
 # Internal imports.
-from models.validations import convert, read_union_text
+from models.validations import convert, read_union_text, shortened
 
 _BASIC_TYPES = (str, int, float, bool)
 """The types a value of a union is converted to, should it be none of the union's types."""
-
-_MAXIMUM_LENGTH = 100
-"""The number of characters of a value shown in an error message: a wrong value can be huge."""
 
 
 class UnsupportedFieldType(TypeError):
@@ -75,18 +72,6 @@ def _list_text(value: Any) -> Any:
         if isinstance(read, list):
             return read
     return [value]
-
-
-def _dict_text(value: Any) -> Any:
-    """
-    :returns: A text as the dict it says ("{'a': 1}"). Other values stay as they are.
-    """
-    if isinstance(value, str):
-        try:
-            return ast.literal_eval(value)
-        except Exception:
-            return value
-    return value
 
 
 def _read_union_text(union_types: tuple, value: Any) -> Any:
@@ -172,7 +157,7 @@ def _lenient(annotation: Any, top: bool, build: _Build) -> Any:
     if annotation is dict or origin is dict:
         key_type, value_type = arguments or (Any, Any)
         values = _lenient(value_type, top=False, build=build)
-        return Annotated[dict[_marked(key_type, build), values], pydantic.BeforeValidator(_dict_text), build]
+        return Annotated[dict[_marked(key_type, build), values], pydantic.BeforeValidator(_literal), build]
     if origin in (Union, UnionType):
         others = [t for t in arguments if t is not NoneType]
         if len(others) == 1:
@@ -243,12 +228,38 @@ def field_adapter(annotation: Any) -> pydantic.TypeAdapter:
     return adapter
 
 
-def _shortened(value: Any) -> str:
+def convert_resolved(annotation: Any, value: Any) -> Any:
     """
-    :returns: The value as text, cut to its first characters.
+    The value of a parameter whose dynamic variables were replaced, in the type of the parameter.
+
+    A parameter of any type takes the literal a text says. A parameter taking text among other types keeps a value of
+    a type of its own: converted to the first type which fits, a date and time would become a text.
+
+    :param annotation: The type of the parameter, as written in the configuration class of a module.
+    :param value: The value.
+    :returns: The converted value.
+    :raises pydantic.ValidationError: If the value does not fit the type.
+    :raises UnsupportedFieldType: If Pydantic can not check the type.
     """
-    text = str(value)
-    return text if len(text) <= _MAXIMUM_LENGTH else text[:_MAXIMUM_LENGTH] + "…"
+    if annotation is Any:
+        return _literal(value)
+    if not isinstance(value, str) and get_origin(annotation) in (Union, UnionType):
+        types = [t for t in get_args(annotation) if t is not NoneType]
+        if str in types and len(types) > 1:
+            return value
+    return field_adapter(annotation).validate_python(value)
+
+
+def _literal(value: Any) -> Any:
+    """
+    :returns: A text as the Python literal it says ('5' as 5, "[1, 2]" as a list). Any other text or value as it is.
+    """
+    if not isinstance(value, str):
+        return value
+    try:
+        return ast.literal_eval(value)
+    except Exception:
+        return value
 
 
 def check_field_type(name: str, annotation: Any, value: Any) -> tuple[Any, str | None]:
@@ -271,4 +282,4 @@ def check_field_type(name: str, annotation: Any, value: Any) -> tuple[Any, str |
         # The check of the type itself failed, e.g. the validator of a class of the module raised a TypeError.
         reason = f"{type(e).__name__}: {e}"
     return value, (f"Expected field {name} to be of type {annotation}. "
-                   f"Got {_shortened(value)} of type {type(value)} instead ({_shortened(reason)}).")
+                   f"Got {shortened(value)} of type {type(value)} instead ({shortened(reason)}).")

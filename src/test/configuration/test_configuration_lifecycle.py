@@ -346,7 +346,7 @@ class TestStartAndStopModule(AppTestCase):
 
     def test_a_module_restarted_with_a_new_configuration_keeps_its_place(self):
         """
-        It was moved to the end of the configuration, so the next save reordered the file.
+        So saving the configuration does not reorder the file.
         """
         self._load()
 
@@ -767,7 +767,7 @@ class _AsyncClientTag(ClientTag):
     """
 
     async def _run(self) -> dict[str, Any]:
-        return {self._dyn(self.configuration.key, "str"): await self.input_module_instance.read_host()}
+        return {self.dyn_parameter("key"): await self.input_module_instance.read_host()}
 
 
 class TestAsyncModules(AppTestCase):
@@ -888,7 +888,7 @@ class TestRetryOfAFailingStart(AppTestCase):
 
     def test_a_module_stopped_while_its_start_is_retried_ends_at_once(self):
         """
-        The retry slept its interval out, so its thread outlived the stop and was reported as leaked.
+        The retry does not wait its interval out, so its thread does not outlive the stop.
         """
         self.patch_config(RETRY_INTERVAL=TIMEOUT * 4)
 
@@ -914,7 +914,7 @@ class TestRetryOfAFailingStart(AppTestCase):
 
     def test_a_module_stopped_while_its_start_is_retried_can_be_started_again_at_once(self):
         """
-        Its start routine slept the retry interval out, so starting it again was refused: it was still running.
+        Its start routine does not wait the retry interval out. Starting it again is refused as long as that runs.
         """
         self.patch_config(RETRY_INTERVAL=TIMEOUT * 4)
         reachable = threading.Event()
@@ -983,8 +983,8 @@ class TestChangesByModules(AppTestCase):
 
     def test_a_stopped_module_can_no_longer_change_the_pipeline(self):
         """
-        Its inbox works off what it had received, after the module was stopped or replaced: it removed or re-added
-        modules of the configuration which had replaced it.
+        Its inbox works off what it received, also after the module was stopped or replaced. It must not remove or add
+        modules of the configuration which replaced it.
         """
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
@@ -1013,8 +1013,8 @@ class TestChangesByModules(AppTestCase):
 
     def test_changes_from_several_threads_are_taken_one_at_a_time(self):
         """
-        The api, the hub and modules change the pipeline from threads of their own. Without a lock, the version of
-        the configuration was counted from a stale value, and modules of one change were dropped by another.
+        The api, the hub and modules change the pipeline from threads of their own. Neither a count of the version nor a
+        module of one change may be lost to another.
         """
         errors = []
 
@@ -1038,8 +1038,7 @@ class TestModulesWhichAreNotStarted(AppTestCase):
 
     def test_a_module_name_in_another_case_is_started(self):
         """
-        The validation found the module whatever the case of its name, but the pipeline did not - and skipped it
-        without a word.
+        Module names are not case sensitive, neither for the validation nor for the pipeline.
         """
         pipeline = self.create_pipeline()
 

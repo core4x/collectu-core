@@ -34,7 +34,11 @@ Please check [collectu.de/docs](https://collectu.de/docs) for detailed informati
    to the root directory (`/collectu-core`). If you have a subscription, also download your
    Git access token to the root directory.
 
-4. Start the application:
+4. Adjust the settings in `settings.ini` if needed. The installation script created the file with the
+   defaults in the root directory. If `local_admin_password` stays empty, the first start generates
+   a password and writes it there.
+
+5. Start the application:
    - **Windows:** double-click `bin\windows\start_local.bat`
    - **Linux:** `sudo chmod +x bin/linux/start_local.sh && sudo bin/linux/start_local.sh`
 
@@ -55,6 +59,9 @@ source venv/bin/activate     # Linux
 
 # Install dependencies
 pip install -r src/requirements.txt
+
+# Create settings.ini with the defaults, and adjust it if needed
+python src/create_settings.py
 ```
 
 Sign in and save your API access token (and Git access token, if subscribed) to the root
@@ -260,6 +267,8 @@ Detailed instructions are available at [collectu.de/docs](https://collectu.de/do
 **Secure commissioning (initial start-up):**
 
 1. Change the default local admin credentials (`local_admin_username` / `local_admin_password` in `settings.ini`).
+   The installation creates `settings.ini` with the defaults. Every start adds the settings a new version brings, and
+   leaves the existing ones as they are.
    For people who only watch the machine, set a local viewer password (`local_viewer_password`) instead of sharing them.
 2. Enable authentication: set `api_authentication = 1`.
 3. Restrict network exposure: set `api_host` to a specific interface or firewall port `8181`;
@@ -280,6 +289,12 @@ git repository. Trigger an update via the frontend/API `update` command or by ru
 release whose signature it has verified and restarts automatically. A plain `git pull` installs
 whatever the branch points to, without that check. Docker users pull the latest image and recreate
 the container. See [SECURITY.md](SECURITY.md#integrity-of-updates).
+
+`settings.ini` and the token files are not touched by an update. Your own changes to other files are
+put back afterwards; the log names those which do not fit the new version, and `git stash list` still
+has them. If an update can not be installed, the installed version stays. If only the user interface
+could not be updated, trigger the update again: it updates an outdated interface even if the
+application itself is up to date.
 
 **Automatic security updates:** Automatic product updates are opt-in and off by default. With
 `Auto-update` switched on in an app's settings on the Collectu Hub (`Account` → `Apps`), the Hub

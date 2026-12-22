@@ -78,7 +78,7 @@ class TestUtilsPluginInterface(unittest.TestCase):
 
     def test_module_docstring_returns_empty_string_without_one(self):
         """
-        The crash case: no docstring must be "", never None.
+        No docstring must be "", never None.
         """
         cls = module_class("collectu_test_bare", None)
         result = utils.plugin_interface.module_docstring(cls)
@@ -432,8 +432,7 @@ class TestRequirementIsInstalled(unittest.TestCase):
     def test_a_requirement_whose_metadata_can_not_be_read_is_not_satisfied(self):
         """
         importlib.metadata gives None as the version of a package whose METADATA file this user may not read - a
-        package another Windows user installed by hard link. Parsing it raised "Invalid version: None", which no
-        caller expects of this function: it took the start of every module requiring the package down.
+        package another Windows user installed by hard link. No caller expects this function to raise.
         """
         with mock.patch.object(importlib.metadata, "version", return_value=None):
             for requirement in ("requests", "requests>=1.0"):
@@ -785,6 +784,27 @@ class TestModuleFiles(_ModuleFolderTestCase):
         with self.assertRaises(Exception):
             utils.plugin_interface.write_module_to_file(module_name="helpers.test_1", code="# Code.\n")
         self.assertEqual(os.listdir(self.folder), [])
+
+    def test_a_name_which_is_a_path_is_refused(self):
+        """
+        It would lead out of the modules folder.
+        """
+        outside = os.path.join(self.root, "outside")
+        existing = os.path.join(self.root, "existing.py")
+        with open(existing, "w", encoding="utf-8") as file:
+            file.write("# Not a module.\n")
+        for name in (f"outputs.{outside}", f"outputs.{outside}/new_1", f"outputs.{existing[:-len('.py')]}",
+                     "outputs.test/collector_1", "outputs.test..collector_1", "outputs."):
+            for custom_folder in ("", "custom"):
+                with self.subTest(name=name, custom_folder=custom_folder):
+                    os.environ["CUSTOM_MODULE_FOLDER"] = custom_folder
+                    with self.assertRaisesRegex(ValueError, "module name"):
+                        utils.plugin_interface.write_module_to_file(module_name=name, code="# Code.\n",
+                                                                    import_module=False)
+        self.assertFalse(os.path.exists(outside + ".py") or os.path.exists(outside))
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "outputs")))
+        with open(existing, encoding="utf-8") as file:
+            self.assertEqual(file.read(), "# Not a module.\n")
 
     def test_a_module_of_the_custom_module_folder_is_updated_there(self):
         os.environ["CUSTOM_MODULE_FOLDER"] = "custom"

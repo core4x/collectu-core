@@ -330,7 +330,7 @@ class TestReportingToTheHub(_MothershipTestCase):
     def test_why_the_hub_refused_a_report_is_logged(self):
         """
         The hub refuses the report of an app id registered to another account, and says what to do about it - which
-        requests leaves out of its error, so the log said no more than "409 Client Error: Conflict".
+        requests leaves out of its error.
         """
         detail = "This app id is registered to another account. Delete the app there."
         # Logging in, and the report that is refused.
@@ -638,6 +638,15 @@ class TestStart(GlobalStateTestCase):
         with self.assertLogs(utils.mothership_interface.logger, level="ERROR"):
             utils.mothership_interface.start(self.pipeline)
         self.assertEqual(self._threads(), [])
+
+    def test_the_hub_is_not_reported_to_if_it_is_turned_off(self):
+        os.environ["HUB_API_ACCESS_TOKEN"] = "the-apps-own-token"
+        for value in ("0", "false"):
+            with self.subTest(value=value):
+                os.environ["REPORT_TO_HUB"] = value
+                with self.assertNoLogs(utils.mothership_interface.logger, level="ERROR"):
+                    utils.mothership_interface.start(self.pipeline)
+                self.assertEqual(self._threads(), [])
 
     def test_every_mothership_is_reported_to(self):
         os.environ["MOTHERSHIPS"] = json.dumps(["http://a:8181", "http://b:8181"])

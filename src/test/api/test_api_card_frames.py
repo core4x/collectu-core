@@ -20,6 +20,13 @@ except ImportError:
     api_available = False
 
 
+def not_json(constant: str):
+    """
+    Python reads the `NaN` and `Infinity` it writes, a browser refuses the whole document.
+    """
+    raise ValueError(f"{constant} is not JSON.")
+
+
 def decode(frame: bytes) -> tuple[dict, list[bytes]]:
     """
     Reads a frame the way the dashboard does.
@@ -27,7 +34,7 @@ def decode(frame: bytes) -> tuple[dict, list[bytes]]:
     :returns: The header, and the bytes of each attachment.
     """
     (length,) = struct.unpack_from("<I", frame, 0)
-    header = json.loads(frame[4:4 + length].decode("utf-8"))
+    header = json.loads(frame[4:4 + length].decode("utf-8"), parse_constant=not_json)
     return header, [frame[offset:offset + size] for offset, size in header["attachments"]]
 
 
@@ -119,6 +126,20 @@ class TestCardFrames(unittest.TestCase):
 
         self.assertEqual(header["payload"]["data"]["fields"]["image"], "not base64!")
         self.assertEqual(attachments, [])
+
+    def test_a_missing_reading_is_sent_as_null(self):
+        """
+        A module without a reading shows NaN. A frame the dashboard can not read is never acknowledged, and after two
+        of them the card is sent nothing anymore.
+        """
+        nan, infinity = float("nan"), float("inf")
+        series = [{"name": "t", "values": [1.5, nan, -infinity]}]
+        header, _ = decode(encode_card_frame({"type": "chart", "series": series, "limits": (0, infinity),
+                                              "names": {nan: "none", 1.5: "some"}}, 1))
+        self.assertEqual(header["payload"], {"type": "chart", "series": [{"name": "t", "values": [1.5, None, None]}],
+                                             "limits": [0, None], "names": {"NaN": "none", "1.5": "some"}})
+        self.assertEqual(len(series[0]["values"]), 3)
+        self.assertNotIn(None, series[0]["values"], "The content is the module's, and stays as it is.")
 
     def test_values_json_cannot_hold_are_sent_as_text_as_before(self):
         header, _ = decode(encode_card_frame({"id": "time", "type": "text", "when": object}, 1))

@@ -365,8 +365,7 @@ class TestPublicKeys(unittest.TestCase):
 
     def test_a_key_the_hub_removed_stops_being_trusted(self):
         """
-        Kept until the app restarted, a key the hub had taken out of its key set - because it leaked - went on
-        verifying tasks here.
+        The hub takes a key out of its key set because it leaked.
         """
         clock = self._clock()
         get = self._serve(self._jwks())

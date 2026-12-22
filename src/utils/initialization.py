@@ -3,6 +3,7 @@ Gets executed at start-up and sets all (default) environment variables given in 
 Furthermore, all defined third party requirements are checked and installed.
 """
 from configparser import ConfigParser
+import io
 import os
 import re
 import logging
@@ -16,6 +17,8 @@ import base64
 # Internal imports.
 import config
 import data_layer
+import utils.default_settings
+import utils.files
 import utils.hierarchy
 import utils.plugin_interface
 
@@ -29,11 +32,8 @@ APP_ID_PATH: str = os.path.join("..", "data", "app_id")
 """
 Where the app id is kept: in the data directory, and nowhere else - the environment variable APP_ID names one instead.
 
-It used to be written into the settings file, which is part of the checkout, and in a container that is the image. An
-app id generated on the first start was written into a file the next container did not have: recreated - for an
-update, or with `docker compose down` and `up` - the app came back with a new id, registered at the hub a second time,
-and left the first one behind as a record that never reports again. The data directory is what a container keeps (the
-volume the compose file of the readme mounts).
+Not in the settings file: a recreated container starts with a new one, while the data directory is what a container keeps
+(the volume the compose file of the readme mounts). An app which loses its id registers at the hub a second time.
 """
 
 
@@ -87,8 +87,7 @@ def _remember_app_id(app_id: str) -> None:
         return
     try:
         os.makedirs(os.path.dirname(APP_ID_PATH), exist_ok=True)
-        with open(APP_ID_PATH, "w", encoding=config.ENCODING) as file:
-            file.write(app_id + "\n")
+        utils.files.write_text(APP_ID_PATH, app_id + "\n")
     except OSError as e:
         logger.warning("Could not remember the app id in {0}: {1}. In a container it is lost with the container "
                        "unless APP_ID is set or the data directory is a volume.".format(APP_ID_PATH, str(e)))
@@ -99,8 +98,7 @@ def _normalize_package_name(name: str) -> str:
     Normalize a distribution name for comparison, following PEP 503.
 
     'ruamel.yaml', 'ruamel-yaml' and 'Ruamel_YAML' all name the same distribution, but
-    requirements.txt and the installed metadata do not have to spell it the same way. Compared
-    verbatim, the difference read as a missing package and triggered a needless reinstall.
+    requirements.txt and the installed metadata do not have to spell it the same way.
 
     :param name: The distribution name as written.
     :returns: The normalized name.
@@ -173,17 +171,108 @@ def check_installed_app_packages():
                                 .format(required_package_str))
 
 
+def reports_to_hub() -> bool:
+    """
+    The setting REPORT_TO_HUB: whether this app reports to the hub and takes tasks from it. If not, it does not contact
+    the hub on its own at all.
+
+    :returns: False if the setting turns it off (0, false, no or off). It is on by default.
+    """
+    return os.environ.get("REPORT_TO_HUB", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def needs_hub_username() -> bool:
+    """
+    :returns: Whether the hub has to be asked whom the api access token belongs to: the app reports to the hub, has a
+        token, and does not know the username yet.
+    """
+    return bool(reports_to_hub() and os.environ.get("HUB_API_ACCESS_TOKEN") and not os.environ.get("HUB_USERNAME"))
+
+
+def _write_settings_file(path: str, parser: ConfigParser):
+    """
+    Write the settings back into the settings file. If that fails, the existing file is kept.
+
+    Caution: the parser turns the name of every setting into lower case.
+
+    :param path: The path of the settings file.
+    :param parser: The settings.
+    :raises OSError: If the file can not be written.
+    """
+    content = io.StringIO()
+    parser.write(content)
+    utils.files.write_text(path, content.getvalue())
+
+
+def _settings_parser() -> ConfigParser:
+    """
+    A parser of the settings file, which takes every value as it is written: a password may contain a '%', which would
+    start a reference to another setting otherwise, and '%off' would be an error.
+
+    :returns: The parser. A comment is a setting without a value, so it is kept when the settings are written back.
+    """
+    return ConfigParser(comment_prefixes='/', allow_no_value=True, interpolation=None)
+
+
+def _read_settings_file(path: str) -> ConfigParser:
+    """
+    Read the settings file.
+
+    :param path: The path of the settings file.
+    :returns: The settings.
+    :raises FileNotFoundError: If the file does not exist.
+    :raises configparser.Error: If the file is not a valid settings file.
+    """
+    parser = _settings_parser()
+    with open(path, encoding=config.ENCODING) as settings_file:
+        parser.read_file(settings_file)
+    return parser
+
+
+def complete_settings_file(path: str) -> ConfigParser:
+    """
+    Read the settings file, and add the settings it lacks with their defaults: all of them on the first start, and
+    after an update the ones the new version brought. What the file has is not changed. A setting which permits
+    something stays off if its line is missing in an existing file (see `Setting.if_deleted`).
+
+    If the file can not be written, the added settings apply to this run of the app all the same.
+
+    :param path: The path of the settings file, which may not exist yet.
+    :returns: The settings.
+    :raises configparser.Error: If the file is not a valid settings file. It is left as it is.
+    """
+    try:
+        parser = _read_settings_file(path)
+    except FileNotFoundError:
+        parser = _settings_parser()
+    missing = [setting for setting in utils.default_settings.DEFAULT_SETTINGS
+               if not parser.has_option("env", setting.name)]
+    if missing:
+        is_new = not parser.has_section("env")
+        values = {setting.name: setting.default if is_new or setting.if_deleted is None else setting.if_deleted
+                  for setting in missing}
+        parser.read_string("[env]\n" + "".join(f"# {setting.description}\n{setting.name} = {values[setting.name]}\n"
+                                               for setting in missing))
+        names = ", ".join(setting.name for setting in missing)
+        try:
+            _write_settings_file(path, parser)
+            logger.info("Added the settings which {0} did not have: {1}.".format(config.SETTINGS_FILENAME, names))
+        except OSError as e:
+            logger.warning("Could not write the settings which {0} does not have. The defaults are used for: {1}. "
+                           "Error was: {2}"
+                           .format(config.SETTINGS_FILENAME, names, str(e)))
+    return parser
+
+
 def load_and_process_settings_file() -> bool:
     """
     Load the ini file and set the environment variables (if not already defined by e.g. docker-compose).
 
-    :return: True if the settings file was updated, false otherwise.
+    :return: True if a password or an app description was generated, as on the first start, false otherwise.
     """
     try:
         settings_path = "../" + config.SETTINGS_FILENAME
-        parser = ConfigParser(comment_prefixes='/', allow_no_value=True)
-        with open(settings_path, encoding=config.ENCODING) as settings_file:
-            parser.read_file(settings_file)
+        parser = complete_settings_file(settings_path)
 
         updated: bool = False
         """Indicates if the config was updated e.g. when auto-generating a local_admin_password."""
@@ -269,9 +358,7 @@ def load_and_process_settings_file() -> bool:
         except Exception as e:
             logger.error("Something went wrong loading API access token: {0}".format(str(e)), exc_info=config.EXC_INFO)
 
-        if (os.environ.get("HUB_API_ACCESS_TOKEN", False) and
-                os.environ.get("REPORT_TO_HUB", False) and
-                not os.environ.get("HUB_USERNAME", False)):
+        if needs_hub_username():
             # Third party imports.
             try:
                 import requests
@@ -301,8 +388,7 @@ def load_and_process_settings_file() -> bool:
 
         # Write updated settings.ini file.
         if updated:
-            with open(settings_path, 'w', encoding=config.ENCODING) as settings_file:  # Caution: everything is automatically lowered...
-                parser.write(settings_file)
+            _write_settings_file(settings_path, parser)
 
         # Everything the path is built from is now set, including the hub username if it
         # could be resolved above. If it could not, main.py keeps retrying and refreshes
@@ -322,9 +408,7 @@ def update_env_variables():
     """
     try:
         settings_path = "../" + config.SETTINGS_FILENAME
-        parser = ConfigParser(comment_prefixes='/', allow_no_value=True)
-        with open(settings_path, encoding=config.ENCODING) as settings_file:
-            parser.read_file(settings_file)
+        parser = _read_settings_file(settings_path)
 
         for key, value in data_layer.settings.items():
             os.environ[key] = value
@@ -334,8 +418,7 @@ def update_env_variables():
                 continue
             parser.set('env', key.lower(), value)
 
-        with open(settings_path, 'w', encoding=config.ENCODING) as settings_file:  # Caution: everything is automatically lowered...
-            parser.write(settings_file)
+        _write_settings_file(settings_path, parser)
 
         # A hierarchy level may have just been edited. The derived path is not one of the
         # settings above - it is not the operator's to set - so it has to be rebuilt here.

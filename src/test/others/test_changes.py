@@ -80,8 +80,8 @@ class TestCountingOnManyThreads(unittest.TestCase):
 
     def test_no_change_is_lost_when_many_threads_count_at_once(self):
         """
-        Every module counts its data objects in the same Changes. Counted without a lock, a thread interrupted between
-        reading and writing the version wrote its older count back over newer ones.
+        Every module counts its data objects in the same Changes. Without a lock, a thread interrupted between reading
+        and writing the version would write an older count over a newer one.
         """
         changes = Changes()
         threads, per_thread = 8, 20_000

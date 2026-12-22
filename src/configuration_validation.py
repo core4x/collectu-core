@@ -80,7 +80,24 @@ def parse_configuration(content: str) -> Any:
     if not yaml:
         logger.warning("Yaml package is not installed, so a configuration can only be read as json.")
         raise Exception("Content seems not to be a valid json.")
-    return _join_surrogates(yaml.load(stream=content, Loader=yaml.FullLoader))
+    return _join_surrogates(_load_yaml(content))
+
+
+def _load_yaml(content: str) -> Any:
+    """
+    Read yaml holding plain values only: a tag naming python code (e.g. `!!python/name:os.system`) is refused.
+
+    The loader written in C is several times faster, but refuses the halves of a surrogate pair (see
+    `parse_configuration`), and not every installation has it. So the loader written in Python has the last word.
+
+    :param content: The yaml.
+    :returns: The deserialized content.
+    :raises yaml.YAMLError: If the content is no valid yaml.
+    """
+    try:
+        return yaml.load(content, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    except yaml.YAMLError:
+        return yaml.safe_load(content)
 
 
 def deserialize(cls, data: dict):

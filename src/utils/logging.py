@@ -183,7 +183,7 @@ def start(logger: logging.Logger):
         # Set the path to the file.
         log_directory = os.path.join(os.path.dirname(__file__), '..', '..', 'logs')
         # A checkout has this folder, but a container volume or a copied-out src tree may not,
-        # and the handler does not create it - the whole logging setup then failed and exited.
+        # and the handler does not create it.
         os.makedirs(log_directory, exist_ok=True)
         file = os.path.join(log_directory, 'Logs.log')
         # Create file handler which creates every day a new file (after five files are created, they are overwritten).
@@ -244,10 +244,8 @@ def adopt(*names: str, level: int = logging.WARNING):
     Have the loggers of a package the app runs on - uvicorn's, fastmcp's - log through the handlers of the app, from the
     given level on: into the log file, the reports and the console, like the app's own records.
 
-    Those are the handlers of the root logger (see start), and a record reaches them by propagating. These loggers used
-    to be handed the handlers of a logger of the app instead, and not to propagate - but no logger of the app has
-    handlers of its own, so their records only reached Python's last resort on stderr: the traceback of a route that
-    raised showed on the console of the machine, and nowhere else.
+    Those are the handlers of the root logger (see start), and a record reaches them by propagating: no other logger of
+    the app has handlers of its own.
 
     A handler the package brought along is removed - fastmcp prints to stderr with rich - or each of its records would
     be written twice.

@@ -11,12 +11,6 @@ loaded from a file in `/configuration` and never touches this — so an app that
 import tinydb has no business refusing to start, and no business refusing to save
 either. In memory, everything works for as long as the process lives; what is lost is
 the history across a restart, and `persistent` is how a client is told that.
-
-The earlier version of this had no abstraction: every call site carried an
-`if tinydb: ... else: <dict operation>`, nine of them in `configuration.py` alone. The
-dict half had never run, and it silently discarded the operator's work without ever
-saying so. Isolating the difference here is what makes the fallback honest — one
-implementation to read, one flag to report, and callers that cannot tell them apart.
 """
 import logging
 import threading
@@ -53,10 +47,8 @@ class Store:
         """
         :returns: how many entries were changed.
 
-        A count rather than tinydb's list of internal document ids. Every caller only
-        ever asked whether it was non-empty, and those ids are meaningless outside the
-        backend that minted them — returning them made the two implementations look
-        like they disagreed when they did not.
+        A count rather than tinydb's list of internal document ids, which are meaningless
+        outside the backend that minted them.
         """
         raise NotImplementedError
 

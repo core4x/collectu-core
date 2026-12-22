@@ -371,9 +371,9 @@ class TestModuleData(ModuleApiTestCase):
         self.assertEqual("#/components/schemas/ModuleDataObject", properties["last_data"]["$ref"])
         self.assertEqual("#/components/schemas/ModuleDataObject", properties["last_log"]["$ref"])
 
-    def test_module_data_answers_what_it_did_before(self):
+    def test_module_data_answers_what_was_built(self):
         """
-        Key for key what `_module_data` builds, as the untyped dicts were served.
+        Key for key what `_module_data` builds.
         """
         expected = to_jsonable_python({"id": "source", **module_router._module_data("source", self.instance("source"))})
         self.assertEqual(expected, self.client.get("/api/v1/module/data/source").json())
@@ -409,7 +409,7 @@ class TestModuleData(ModuleApiTestCase):
 
     def test_a_key_which_is_no_string_is_served_as_one(self):
         """
-        `{1: 2, "a": 3}` was served as `{"1": 2, "a": 3}`: the key must not drop the whole fields (or tags).
+        `{1: 2, "a": 3}` as `{"1": 2, "a": 3}`: the key must not drop the whole fields (or tags).
         """
         self._put_data("keys", fields={1: 2, "a": 3}, tags={2: "x", "b": "y"})
         response = self.client.get("/api/v1/module/data/keys")
@@ -428,7 +428,7 @@ class TestModuleData(ModuleApiTestCase):
 
     def test_an_epoch_time_is_served_unchanged(self):
         """
-        A module may pass a time through which is no ISO string (the old route served `1734080000.5` as it was).
+        A module may pass a time through which is no ISO string.
         """
         for time in (1734080000, 1734080000.5):
             with self.subTest(time=time):

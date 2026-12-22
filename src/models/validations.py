@@ -21,6 +21,18 @@ class ValidationError(Exception):
     pass
 
 
+_MAXIMUM_LENGTH = 100
+"""The number of characters of a value shown in an error message: a wrong value can be huge."""
+
+
+def shortened(value: Any) -> str:
+    """
+    :returns: The value as text, cut to its first characters.
+    """
+    text = str(value)
+    return text if len(text) <= _MAXIMUM_LENGTH else text[:_MAXIMUM_LENGTH] + "…"
+
+
 def _types_of(union_types: tuple) -> tuple[type, ...]:
     """
     :param union_types: The types of a union, e.g. (str, list[str], None).

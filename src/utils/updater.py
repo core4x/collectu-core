@@ -6,7 +6,7 @@ An update installs the newest release whose tag is signed by a key the installed
 (utils/signed_releases.py) - not whatever the branch points to. A task signature only says that the hub asked for an
 update, and the connection to GitHub only says that GitHub answered: whoever could push to the repository, or answer
 in GitHub's place, would otherwise be running code on every Core that updates. config.VERIFY_UPDATE_SIGNATURE switches
-this off for development, and the updater then follows the branch of the checkout as it used to.
+this off for development, and the updater then follows the branch of the checkout.
 """
 import os
 import shlex
@@ -35,17 +35,17 @@ except Exception:
 
 def restart_arguments() -> list[str]:
     """
-    The arguments the application is started again with: the interpreter, and what it was started with.
+    The arguments the application is started again with: the interpreter, and what it was started with. The script is
+    named without its folder, since that folder is the working directory of the app (see main.py).
 
     On Windows each of them is quoted where it needs to be. A Windows process is not handed a list of
     arguments but one command line, which os.execv builds by joining the arguments with spaces - as they
     are, without quoting them. An interpreter below 'C:\\Program Files' or any other folder with a space in
-    its name was split in two that way: the new process took the second half for the script to run, did not
-    find it and ended, and the application was gone after every update instead of restarted.
+    its name would be split in two that way, and the application would not start again.
 
     :returns: The arguments for os.execv.
     """
-    arguments = [sys.executable] + sys.argv
+    arguments = [sys.executable, os.path.basename(sys.argv[0]), *sys.argv[1:]]
     if sys.platform == "win32":
         return [subprocess.list2cmdline([argument]) for argument in arguments]
     return arguments
@@ -67,8 +67,7 @@ def trust_repository():
     Git refuses a repository whose folder belongs to somebody else ("detected dubious ownership"): one found by
     accident, in a folder another user can write to, could carry a configuration or hooks that run commands as
     whoever calls git there. An installation shared by several Windows users is exactly that - it belongs to the
-    one who installed it, or to the Administrators group -, so for everybody else the version was unknown and every
-    update check failed.
+    one who installed it, or to the Administrators group -, so git refuses it to everybody else.
 
     This repository is no accident, though. The app is executing the code in this folder already, so whoever can
     write to its .git can as well write to its Python files: trusting the one adds nothing to what running the
@@ -164,8 +163,8 @@ def check_git_access_token() -> bool:
         logger.error("The known hosts of GitHub ({0}) are missing, so the interface submodule cannot be updated."
                      .format(known_hosts))
     # Git runs this in a shell, so every value is quoted for one. The known hosts are quoted once more, for ssh itself:
-    # UserKnownHostsFile takes a list of files separated by spaces, so an installation in 'Collectu GitHub' named two
-    # files that do not exist - and with strict checking, no host was known at all.
+    # UserKnownHostsFile takes a list of files separated by spaces, so the path of an installation in 'Collectu GitHub'
+    # would name two files that do not exist.
     os.environ['GIT_SSH_COMMAND'] = " ".join([
         "ssh",
         "-i", shlex.quote(str(token_file)),
@@ -364,7 +363,8 @@ def _check_for_updates(with_submodule: bool = True) -> _Update:
 
         # Update local refs. The tags with them, since a release is a tag; --force, since a tag moved upstream would
         # otherwise fail the whole fetch - and whatever it points to now has to pass the signature check anyway.
-        repo.git.fetch("origin", "--tags", "--force")
+        # Without the interface, which git would fetch along: not being allowed to is no reason to miss an update.
+        repo.git.fetch("origin", "--tags", "--force", "--no-recurse-submodules")
 
         update = _pending_update(repo)
         # Logged as errors either way: a release tag that does not hold is either a broken release or somebody
@@ -408,9 +408,167 @@ def check_for_updates(with_submodule: bool = True) -> int:
     return update.commits if update.target else 0
 
 
+def _number_of_stashes(repo) -> int:
+    """
+    How many stashes the repository of the app holds, the ones the user made by hand included.
+
+    :param repo: The repository of the app.
+    :returns: The number of stashes.
+    """
+    return len(repo.git.stash("list").splitlines())
+
+
+def _put_back_local_changes(repo) -> str:
+    """
+    Apply the newest stash to the working tree. Git puts back every change which does not conflict. A file which does
+    is left as the installed version has it, without conflict markers, and the stash is kept.
+
+    :param repo: The repository of the app.
+    :returns: What could not be put back, or an empty string.
+    :raises git.exc.GitCommandError: If the conflicts can not be cleaned up.
+    """
+    try:
+        repo.git.stash("pop")
+        return ""
+    except git.exc.GitCommandError as e:
+        # Names an untracked file which the installed version has as well.
+        reason = str(e.stderr).strip()
+    conflicts = [name for name in repo.git.diff("--name-only", "--diff-filter=U", "-z").split("\0") if name]
+    # Marks the conflicts as resolved, without changing a file.
+    repo.git.reset()
+    if conflicts:
+        # A file the installed version does not have any more stays as the user changed it.
+        tracked = repo.git(literal_pathspecs=True).ls_files("-z", "--", *conflicts).split("\0")
+        tracked = [name for name in tracked if name]
+        if tracked:
+            repo.git(literal_pathspecs=True).checkout("HEAD", "--", *tracked)
+    return ("Not every local change could be put back. They remain stashed (git stash list): {0}"
+            .format(" ".join(filter(None, [", ".join(conflicts), reason]))))
+
+
+def _roll_back(repo, installed: str, target: str | None, stashed: bool):
+    """
+    Make the working tree what it was before an update which failed. What can not be done is logged.
+
+    :param repo: The repository of the app.
+    :param installed: The id of the commit which was installed.
+    :param target: The id of the commit which could not be installed, if it was tried.
+    :param stashed: Whether the local changes were stashed.
+    """
+    try:
+        repo.git.reset("--hard", installed)
+        if target:
+            # Git leaves the files it wrote already, if the installed version does not have them.
+            added = repo.git.diff("--name-only", "--no-renames", "--diff-filter=A", "-z", installed, target)
+            added = [name for name in added.split("\0") if name]
+            if added:
+                repo.git(literal_pathspecs=True).clean("--force", "--quiet", "--", *added)
+        problem = _put_back_local_changes(repo) if stashed else ""
+        if problem:
+            logger.warning(problem)
+        logger.info("The update failed, and the version which was installed is restored.")
+    except Exception as e:
+        logger.error("Could not restore the version which was installed ({0}){1}: {2}"
+                     .format(installed, ". The local changes remain stashed (git stash list)" if stashed else "",
+                             str(e)), exc_info=config.EXC_INFO)
+
+
+def _install(repo, target: str) -> bool:
+    """
+    Make the working tree a commit, with all local changes stashed: tracked and untracked files, but not the ignored
+    ones - the settings and the tokens stay where they are. If that fails, everything is as it was.
+
+    :param repo: The repository of the app.
+    :param target: The id of the commit.
+    :returns: Whether there were local changes to stash. Otherwise, the newest stash is one the user made by hand.
+    :raises git.exc.GitCommandError: If the commit can not be installed.
+    """
+    installed = repo.head.commit.hexsha
+    # Marks conflicts left by an earlier update as resolved, without changing a file. Git stashes nothing before.
+    repo.git.reset()
+    stashes_before = _number_of_stashes(repo)
+    try:
+        repo.git.stash("push", "-u", "-m", "auto-update")
+    except Exception:
+        # Git fails after stashing if it can not remove a file from the working tree.
+        if _number_of_stashes(repo) > stashes_before:
+            _roll_back(repo, installed, target=None, stashed=True)
+        raise
+    stashed = _number_of_stashes(repo) > stashes_before
+    try:
+        # By its id rather than by the tag or the branch, which a fetch in the meantime could have moved somewhere
+        # unverified.
+        repo.git.reset("--hard", target)
+    except Exception:
+        _roll_back(repo, installed, target=target, stashed=stashed)
+        raise
+    return stashed
+
+
+def _interface_is_outdated(repo) -> bool:
+    """
+    Whether the interface submodule is another version than the one the installed version of the app names.
+
+    :param repo: The repository of the app.
+    :returns: False as well if the interface was never cloned.
+    """
+    return any(line.startswith("+") for line in repo.git.submodule("status").splitlines())
+
+
+def _update_interface(repo) -> str:
+    """
+    Update the interface submodule to the version the installed version of the app names, if it was cloned.
+
+    :param repo: The repository of the app.
+    :returns: Why it could not be updated, or an empty string. It is what it was before then.
+    """
+    if folder_exists_and_empty("./interface"):
+        return ""
+    reason = ""
+    try:
+        if check_git_access_token():
+            logger.info("Updating the interface...")
+            repo.git.submodule("sync", "--recursive")  # Update .git/config
+            _update_submodules(repo, "--init", "--recursive", "--force")
+        else:
+            reason = "There is no valid git access token."
+        if not _interface_is_outdated(repo):
+            return ""
+    except Exception as e:
+        reason = str(e)
+    return "The interface could not be updated and stays as it was. {0}".format(reason).strip()
+
+
+def _update_outdated_interface() -> str:
+    """
+    Update the interface of an app which is up-to-date itself, and restart. An earlier update may not have been able
+    to, since it does not hold back the app.
+
+    :returns: What was done or could not be done, or an empty string if the interface is up-to-date.
+    """
+    try:
+        repo = _repository()
+        if not _interface_is_outdated(repo):
+            return ""
+    except Exception as e:
+        logger.error("Could not check the version of the interface: {0}".format(str(e)), exc_info=config.EXC_INFO)
+        return ""
+    problem = _update_interface(repo)
+    if problem:
+        logger.error(problem)
+        return problem
+    message = "The interface was updated."
+    logger.info(message)
+    restart_application()
+    return message
+
+
 def update_app() -> str:
     """
-    Pulls updates and restarts if needed.
+    Installs the pending update and restarts. Local changes are put back on top of it, where they do not conflict.
+
+    An update which can not be installed leaves the installation as it was. An interface which can not be updated does
+    not hold back the app. It is updated by the next call, even if there is no update of the app by then.
 
     :return: Status message.
     """
@@ -419,53 +577,29 @@ def update_app() -> str:
 
     update = _check_for_updates()
 
-    if update.target is None and update.refused:
-        # The newest of them is the one an operator asked for.
-        return f"Update refused: {update.refused[-1]}"
     if update.target is None:
-        message = f"{config.APP_NAME} is already up-to-date."
-        logger.info(message)
-        return message
+        if update.refused:
+            # The newest of them is the one an operator asked for.
+            message = f"Update refused: {update.refused[-1]}"
+        else:
+            message = f"{config.APP_NAME} is already up-to-date."
+            logger.info(message)
+        return f"{message} {_update_outdated_interface()}".strip()
 
     try:
+        logger.info("Updating app...")
         repo = _repository()
-
-        # --- AUTO-UPDATER POLICY ---
-        # Never merge on dirty trees. Never prompt. Remote always updates.
-
-        # 1. Stash ALL local changes (tracked + untracked).
-        # Record whether this actually created a stash. On a clean tree 'stash push' stores
-        # nothing, and the unconditional 'stash pop' in step 4 then popped whatever the user
-        # had stashed by hand earlier - applying unrelated changes on top of the update.
-        stashes_before = len(repo.git.stash("list").splitlines())
-        repo.git.stash("push", "-u", "-m", "auto-update")
-        stash_created = len(repo.git.stash("list").splitlines()) > stashes_before
-        # 2. Force the working tree to the commit that was verified (deterministic update). By its id rather than
-        # by the tag or the branch, which a fetch in the meantime could have moved somewhere unverified.
-        repo.git.reset("--hard", update.target)
-        # 3. Update submodules if applicable.
-        if check_git_access_token() and not folder_exists_and_empty("./interface"):
-            logger.info("Updating app and submodules...")
-            try:
-                repo.git.submodule("sync", "--recursive")  # Update .git/config
-                _update_submodules(repo, "--init", "--recursive", "--force")
-            except Exception as e:
-                logger.error("Could not update app submodule: {0}".format(str(e)), exc_info=config.EXC_INFO)
-        else:
-            logger.info("Updating app...")
-        # 4. Best-effort restore local changes, but only the ones we stashed ourselves.
-        if stash_created:
-            try:
-                repo.git.stash("pop")
-            except git.exc.GitCommandError:
-                # Do NOT fail updater — stash is preserved for safety.
-                logger.warning("Local changes could not be reapplied automatically. They remain stashed.")
+        stashed = _install(repo, update.target)
+        problems = [_update_interface(repo), _put_back_local_changes(repo) if stashed else ""]
 
         # Refresh version info.
         check_for_updates(with_submodule=False)
 
         message = f"Successfully updated. {update.commits} new commit(s) applied."
         logger.info(message)
+        for problem in filter(None, problems):
+            logger.error(problem)
+            message += f" {problem}"
         restart_application()
         return message
     except Exception as e:

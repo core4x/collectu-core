@@ -17,11 +17,9 @@ this app authenticates as, and the control module is the app description, which 
 falls back to the hostname. Everything between is the operator's knowledge of their own
 plant and is read from the environment, like every other setting.
 
-A level nobody filled in is *left out of the path* rather than filled with a placeholder.
-That is what keeps the default path identical to what deployments have been publishing
-all along - '<hub username>/<app description>' - so adding this feature moves nobody's
-MQTT topics. Set the levels you have and the namespace grows downwards from the
-enterprise; leave them empty and nothing changes. The cost is that the path has no fixed
+A level nobody filled in is *left out of the path* rather than filled with a placeholder,
+so without any level in between the path is '<hub username>/<app description>'. Set the
+levels you have and the namespace grows downwards from the enterprise. The cost is that the path has no fixed
 depth, so a subscriber cannot address a level by position ('+/+/+/#') unless every app it
 covers fills the same levels in - which is a good reason to fill them all in on a site
 that wants to subscribe that way, and no reason to invent segments for one that does not.
@@ -85,10 +83,9 @@ LEVELS: tuple[Level, ...] = (
 """
 The levels, top down.
 
-The app description has always been the name of this particular app among its siblings, 
-which is exactly what the control module level means, and it is what the hub stores, what the
-fleet list shows and what the existing MQTT topics are built from. A second name for it
-would have been a second source of truth.
+The app description is the name of this particular app among its siblings, which is exactly
+what the control module level means, and it is what the hub stores and the fleet list shows.
+A second name for it would be a second source of truth.
 """
 
 ENTERPRISE: Level = LEVELS[0]

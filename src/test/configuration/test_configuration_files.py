@@ -15,7 +15,7 @@ import utils.hub_connection
 import configuration_library
 import configuration_validation
 from configuration_library import configuration_files, configuration_path
-from test.helpers import TIMEOUT, AppTestCase, Collector, Source, module_config, wait_for
+from test.helpers import TIMEOUT, AppTestCase, Collector, Source, full_disk, module_config, wait_for
 
 # Third party imports.
 import yaml
@@ -143,7 +143,7 @@ class TestValidateConfiguration(AppTestCase):
     def test_an_emoji_in_json_is_read_as_one_character(self):
         """
         json.dumps escapes an emoji as a surrogate pair, which PyYAML decodes into two lone surrogates - a string the
-        api can not encode as utf-8, so the editor showed no configuration at all.
+        api can not encode as utf-8.
         """
         _, configuration_dict, errors = self._validate([dict(PIPELINE[0], measurement="\U0001F7E2 ok"), PIPELINE[1]])
         self.assertEqual(errors, {})
@@ -152,7 +152,7 @@ class TestValidateConfiguration(AppTestCase):
 
     def test_lone_surrogates_in_a_yaml_file_are_joined(self):
         """
-        A file saved before the above was fixed holds the halves as escapes, "\\uD83D\\uDFE2", and loads repaired.
+        A file may hold the halves as escapes, "\\uD83D\\uDFE2".
         """
         content = ("- id: source\n"
                    "  module_name: inputs.test.source_1.variable\n"
@@ -167,6 +167,18 @@ class TestValidateConfiguration(AppTestCase):
         self.assertEqual(errors, {})
         self.assertEqual(configuration[0].measurement, "\U0001F7E2 ok")
         self.assertEqual(configuration_dict[0]["measurement"], "\U0001F7E2 ok")
+
+    def test_a_tag_naming_python_code_is_refused(self):
+        for content in ("!!python/name:os.system", "!!python/object/apply:os.getcwd []", "!!python/module:os"):
+            with self.subTest(content=content), self.assertRaises(yaml.YAMLError):
+                configuration_validation.parse_configuration(f"- id: {content}\n")
+
+    def test_every_value_a_configuration_may_hold_is_read_as_it_was_written(self):
+        values = {"text": "a: b # c\nline\ttab", "looks like a number": "1e3", "looks like a bool": "on",
+                  "looks like a date": "2024-01-01", "quotes": "'\"", "empty": "", "none": None, "bool": True,
+                  "integer": 1, "float": 1.5, "infinite": float("inf"), "nested": [1, [2, {}], {"a": {"b": []}}],
+                  "accent": "Prüfstand", "emoji": "\U0001F7E2"}
+        self.assertEqual(configuration_validation.parse_configuration(yaml.dump([values])), [values])
 
     def test_a_surrogate_without_its_other_half_is_replaced(self):
         _, configuration_dict, errors = self._validate('[{"id": "source", "module_name": '
@@ -486,12 +498,33 @@ class TestSaveConfiguration(AppTestCase):
         self.assertEqual(self.pipeline.load_file("saved.yml"), {})
         self.assertEqual(self.pipeline.configuration_dict, pipeline)
 
-    def test_a_file_which_could_not_be_written_completely_is_removed(self):
-        with mock.patch.object(yaml, "dump", side_effect=OSError("No space left on device.")):
+    @unittest.skipUnless(os.name == "posix", "The size of a file can only be limited on posix.")
+    def test_a_file_which_can_not_be_written_completely_leaves_nothing_behind(self):
+        with full_disk():
             success, message = configuration_library.save_file(json.dumps(PIPELINE), "saved.yml")
         self.assertFalse(success)
-        self.assertIn("No space left on device.", message)
-        self.assertFalse(os.path.exists(os.path.join(self.root, "configuration", "saved.yml")))
+        self.assertIn("Could not write to configuration file saved.yml", message)
+        self.assertEqual(os.listdir(os.path.join(self.root, "configuration")), [])
+
+    @unittest.skipUnless(os.name == "posix", "The size of a file can only be limited on posix.")
+    def test_the_existing_file_is_kept_if_the_new_one_can_not_be_written(self):
+        configuration_library.save_file(json.dumps(PIPELINE), "saved.yml")
+        changed = [dict(PIPELINE[0], measurement="changed"), PIPELINE[1]]
+
+        with full_disk():
+            success, _ = configuration_library.save_file(json.dumps(changed), "saved.yml")
+
+        self.assertFalse(success)
+        self.assertEqual(self._read("saved.yml"), PIPELINE)
+        self.assertEqual(os.listdir(os.path.join(self.root, "configuration")), ["saved.yml"])
+
+    def test_the_existing_file_is_kept_if_the_new_one_can_not_be_serialized(self):
+        configuration_library.save_file(json.dumps(PIPELINE), "saved.yml")
+        with mock.patch.object(yaml, "dump", side_effect=yaml.YAMLError("cannot represent an object")):
+            success, message = configuration_library.save_file(json.dumps(PIPELINE), "saved.yml")
+        self.assertFalse(success)
+        self.assertIn("cannot represent an object", message)
+        self.assertEqual(self._read("saved.yml"), PIPELINE)
 
 
 class TestConfigurationLibrary(AppTestCase):
@@ -526,8 +559,8 @@ class TestConfigurationLibrary(AppTestCase):
 
     def test_closing_writes_what_is_still_queued(self):
         """
-        The worker is a daemon thread, which ends with the app: what it had not written yet when the app stopped - the
-        autosave of a configuration started just before - was lost.
+        The worker is a daemon thread, which ends with the app: what it has not written yet, e.g. the autosave of a
+        configuration started just before, would be lost.
         """
         library = self.pipeline.library
         library.start()

@@ -46,11 +46,10 @@ class Changes:
         Count a change, and wake the watchers.
 
         Counted under the lock, although it is called for every data object a module passes on: `version += 1` reads,
-        adds and writes, and a thread interrupted in between wrote its older count back over newer ones - the version
-        went back, a reader who had looked in between saw its own count again, and missed the next change. The lock is
-        uncontended almost always, which costs a fraction of a microsecond. A watcher registers before it compares the
-        version (see `wait_for_change`): a change counted before it registered shows in that comparison, and one
-        counted after wakes it.
+        adds and writes, so a thread interrupted in between would write an older count over a newer one, and a reader
+        would miss a change. The lock is uncontended almost always, which costs a fraction of a microsecond. A watcher
+        registers before it compares the version (see `wait_for_change`): a change counted before it registered shows in
+        that comparison, and one counted after wakes it.
         """
         with self._lock:
             self.version += 1

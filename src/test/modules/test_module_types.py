@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest import mock
@@ -22,7 +23,7 @@ import utils.plugin_interface
 from metrics import Flow, current_flow, metrics_registry
 from modules.base.base import AbstractModule
 from modules.base.inputs.base import AbstractInputModule, AbstractTagModule, AbstractVariableModule
-from modules.base.outputs.base import AbstractOutputModule
+from modules.base.outputs.base import AbstractOutputModule, DestinationUnreachable
 from modules.base.processors.base import AbstractProcessorModule
 from test.helpers import TIMEOUT, Buffer, GlobalStateTestCase, Received, wait_for
 
@@ -338,7 +339,7 @@ class TestProcessorModule(GlobalStateTestCase):
             def _run(self, data: models.Data) -> models.Data:
                 self.running.set()
                 self.proceed.wait(TIMEOUT)
-                self.received.append(self._dyn("${local.value}"))
+                self.received.append(self.dyn_value("${local.value}"))
                 return data
 
         processor = self._processor(Resolving, thread_safe=True)
@@ -351,6 +352,94 @@ class TestProcessorModule(GlobalStateTestCase):
 
         self.assertTrue(processor.received.wait_for(2))
         self.assertEqual(processor.received.items, [1, 2], "A waiting data object was resolved instead.")
+
+    def _assert_local_variables_are_those_of_the_own_data_object(self, cls):
+        """
+        Two threads of the module process a data object each at the same time, and resolve ${local.value} only once
+        both of them have started.
+
+        :param cls: The processor. It waits for `both` in _run, before it appends the given and the resolved value.
+        """
+        processor = self._processor(cls)
+        processor.configuration.worker_count = 2
+        processor.run(_data(1))
+        processor.run(_data(2))
+        self.assertTrue(processor.received.wait_for(2))
+        self.assertEqual(sorted(processor.received.items), [(1, 1), (2, 2)])
+
+    def test_local_variables_are_those_of_the_own_data_object_with_several_threads(self):
+        class Resolving(_Processor):
+            both = threading.Barrier(2)
+
+            def _run(self, data: models.Data) -> None:
+                self.both.wait(TIMEOUT)
+                self.received.append((data.fields["value"], self.dyn_value("${local.value}", int)))
+
+        self._assert_local_variables_are_those_of_the_own_data_object(Resolving)
+
+    def test_local_variables_are_those_of_the_own_data_object_in_an_async_run(self):
+        class Resolving(_Processor):
+            started_runs = 0
+
+            async def _run(self, data: models.Data) -> None:
+                self.started_runs += 1
+                while self.started_runs < 2:
+                    await asyncio.sleep(0.001)
+                self.received.append((data.fields["value"], self.dyn_value("${local.value}", int)))
+
+        self._assert_local_variables_are_those_of_the_own_data_object(Resolving)
+
+    def test_a_module_may_name_the_data_object_local_variables_are_resolved_against(self):
+        class Splitting(_Processor):
+            def _run(self, data: models.Data) -> None:
+                for value in (10, 20):
+                    self.current_input_data = _data(value)
+                    self.received.append(self.dyn_value("${local.value}", int))
+
+        processor = self._processor(Splitting)
+        processor.run(_data(1))
+        self.assertTrue(processor.received.wait_for(2))
+        self.assertEqual(processor.received.items, [10, 20])
+
+    def test_a_thread_of_its_own_resolves_local_variables_against_the_last_data_object(self):
+        """
+        E.g. the one of a module which collects data objects and writes them once in a while.
+        """
+        processor = self._processor()
+        processor.run(_data(1, measurement="temperature"))
+        processor.run(_data(2, measurement="pressure"))
+        self.assertTrue(_handled("processor", 2))
+        self.assertEqual(processor.dyn_value("${local.measurement}"), "pressure")
+
+    def test_a_buffer_module_does_not_see_the_data_object_of_the_module_it_buffers_for(self):
+        """
+        It is called on the thread of that module.
+        """
+        class Resolving(Buffer):
+            seen = "nothing"
+
+            def store_buffer_data(self, module_id: str, data: models.Data) -> bool:
+                self.seen = self.current_input_data
+                return super().store_buffer_data(module_id, data)
+
+        class Unreachable(_Output):
+            def _run(self, data: models.Data):
+                self.received.append(data)
+                raise DestinationUnreachable("The broker does not answer.")
+
+        buffer = Resolving(models.OutputModule(id="buffer", module_name="outputs.test.buffer_1", is_buffer=True))
+        self.pipeline.buffer = buffer
+        self.addCleanup(buffer._release_event_loop)
+        output = Unreachable(models.OutputModule(id="output", module_name="outputs.test.collector_1", buffered=True))
+        self.put("output", output)
+        self.addCleanup(output._release_event_loop)
+        self.addCleanup(_deactivate, output)
+        output.started.set()
+
+        output.run(_data(1))
+
+        self.assertTrue(wait_for(lambda: buffer.stored["output_buffer"]))
+        self.assertIsNone(buffer.seen)
 
 
 def _deactivate(module):
@@ -377,6 +466,24 @@ class _Output(AbstractOutputModule):
         self.received.append(data.fields["value"])
 
 
+class _Unreachable(_Output):
+    """
+    An output module whose destination is down until it is said to be reachable. Says so meanwhile, as the documentation
+    of _run asks for.
+    """
+
+    def __init__(self, configuration):
+        super().__init__(configuration=configuration)
+        self.reachable = False
+        self.attempts = Received()
+
+    def _run(self, data: models.Data):
+        self.attempts.append(data.fields["value"])
+        if not self.reachable:
+            raise DestinationUnreachable("The broker does not answer.")
+        self.received.append(data.fields["value"])
+
+
 class _AsyncBuffer(Buffer):
     """
     A buffer module whose buffer methods are async, as those of a buffer with an async client are.
@@ -396,6 +503,224 @@ class _AsyncBuffer(Buffer):
         self.threads.add(threading.current_thread().name)
         await asyncio.sleep(0)
         return Buffer.get_buffer_data(self, module_id)
+
+
+class _Polling(AbstractVariableModule):
+    """
+    A variable module reading its source - what the test left in `readings` - again and again.
+    """
+
+    @dataclass
+    class Configuration(models.VariableModule):
+        """
+        The configuration model of the module.
+        """
+        interval: float = field(metadata=dict(description="The interval in seconds.", required=False), default=0.0)
+        only_forward_on_change: bool = field(metadata=dict(description="Only changes?", required=False), default=False)
+
+    def __init__(self, configuration):
+        super().__init__(configuration=configuration)
+        self.readings: list = []
+        """What the next calls of _run return, or raise. The last one is repeated."""
+        self.reads: list[float] = []
+        """When _run was called."""
+
+    def _run(self):
+        self.reads.append(time.monotonic())
+        reading = self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
+        if isinstance(reading, Exception):
+            raise reading
+        return reading() if callable(reading) else reading
+
+
+class TestPollingVariableModule(GlobalStateTestCase):
+    """
+    A variable module implementing _run is read every `interval` seconds, or once without an interval.
+    """
+
+    def _variable(self, *readings, cls: type[_Polling] = _Polling, **parameters) -> _Polling:
+        variable = cls(cls.Configuration(id="variable", module_name="inputs.test.polling_1.variable",
+                                         measurement="machine", **parameters))
+        variable.readings = list(readings)
+        self.put("variable", variable)
+        self.addCleanup(variable._release_event_loop)
+        self.forwarded = Received()
+        self.enterContext(mock.patch.object(AbstractModule, "_call_links",
+                                            lambda module, data: self.forwarded.append(data)))
+        return variable
+
+    def _start(self, variable: _Polling) -> threading.Thread:
+        """Starts the module on a thread of its own, as the pipeline does, and stops it when the test ends."""
+        thread = threading.Thread(target=variable._invoke, args=(variable.start,))
+        self.addCleanup(thread.join, TIMEOUT)
+        self.addCleanup(setattr, variable, "active", False)
+        thread.start()
+        return thread
+
+    def _fields(self) -> list[dict]:
+        return [data.fields for data in self.forwarded.items]
+
+    def test_without_an_interval_it_is_read_once(self):
+        variable = self._variable({"speed": 5})
+        variable.start()
+        self.assertEqual(self._fields(), [{"speed": 5}])
+        self.assertEqual(self.forwarded.items[0].measurement, "machine")
+
+    def test_it_is_read_again_after_the_interval(self):
+        variable = self._variable({"speed": 1}, {"speed": 2}, {"speed": 3}, interval=0.02)
+        self._start(variable)
+        self.assertTrue(self.forwarded.wait_for(3))
+        self.assertEqual(self._fields()[:3], [{"speed": 1}, {"speed": 2}, {"speed": 3}])
+
+    def test_a_data_object_is_forwarded_as_it_is(self):
+        data = _data(1, measurement="own")
+        self._variable(data).start()
+        self.assertIs(self.forwarded.items[0], data)
+
+    def test_several_data_objects_are_forwarded_one_by_one(self):
+        self._variable([_data(1), {"value": 2}]).start()
+        self.assertEqual(self._fields(), [{"value": 1}, {"value": 2}])
+
+    def test_a_run_may_yield_its_data_objects(self):
+        def rows():
+            yield _data(1)
+            self.assertEqual(len(self.forwarded.items), 1, "The first one waited for the second one.")
+            yield _data(2)
+
+        self._variable(rows).start()
+        self.assertEqual(self._fields(), [{"value": 1}, {"value": 2}])
+
+    def test_nothing_is_forwarded_if_there_is_nothing(self):
+        self._variable(None).start()
+        self.assertEqual(self.forwarded.items, [])
+
+    def test_only_changes_are_forwarded_if_configured(self):
+        variable = self._variable({"speed": 1}, {"speed": 1}, {"speed": 2}, None, {"speed": 2}, {"speed": 1},
+                                  {"speed": 1}, interval=0.01, only_forward_on_change=True)
+        self._start(variable)
+        self.assertTrue(wait_for(lambda: len(variable.reads) > 8))
+        self.assertEqual(self._fields(), [{"speed": 1}, {"speed": 2}, {"speed": 1}])
+
+    def test_several_data_objects_are_forwarded_again_if_one_of_them_changed(self):
+        def rows(*values):
+            return lambda: (_data(value) for value in values)
+
+        variable = self._variable(rows(1, 2), rows(1, 2), rows(1, 3), interval=0.01, only_forward_on_change=True)
+        self._start(variable)
+        self.assertTrue(wait_for(lambda: len(variable.reads) > 4))
+        self.assertEqual([fields["value"] for fields in self._fields()], [1, 2, 1, 3])
+
+    def test_a_change_within_the_same_dict_is_a_change(self):
+        class Counting(_Polling):
+            state = {"count": 0}
+
+            def _run(self):
+                self.state["count"] += 1
+                return self.state
+
+        variable = self._variable(cls=Counting, interval=0.01, only_forward_on_change=True)
+        self._start(variable)
+        self.assertTrue(self.forwarded.wait_for(3))
+
+    def test_a_module_may_detect_its_changes_itself(self):
+        # Each of the readings is a new row, although it has the same values as the one before.
+        class Rows(_Polling):
+            detects_changes = True
+
+        variable = self._variable({"speed": 1}, {"speed": 1}, None, cls=Rows, interval=0.01,
+                                  only_forward_on_change=True)
+        self._start(variable)
+        self.assertTrue(wait_for(lambda: len(variable.reads) > 4))
+        self.assertEqual(self._fields(), [{"speed": 1}, {"speed": 1}])
+
+    def test_a_module_may_have_a_read_method_of_its_own(self):
+        class Reading(_Polling):
+            def _read(self):
+                raise AssertionError("This one is not the method of the base class.")
+
+        self._variable({"speed": 5}, cls=Reading).start()
+        self.assertEqual(self._fields(), [{"speed": 5}])
+
+    def test_an_error_is_reported_and_it_is_read_again(self):
+        variable = self._variable(ConnectionError("The machine does not answer."), {"speed": 1}, interval=0.01)
+        with self.assertLogs(variable.logger, level="ERROR") as logs:
+            self._start(variable)
+            self.assertTrue(self.forwarded.wait_for(1))
+        self.assertIn("The machine does not answer.", logs.output[0])
+        self.assertEqual(_totals("variable")["errors"], 1)
+
+    def test_an_async_run_is_awaited(self):
+        class AsyncPolling(_Polling):
+            async def _run(self):
+                await asyncio.sleep(0)
+                return super()._run()
+
+        self._variable({"speed": 5}, cls=AsyncPolling).start()
+        self.assertEqual(self._fields(), [{"speed": 5}])
+
+    def test_the_time_reading_takes_is_part_of_the_interval(self):
+        def slow():
+            time.sleep(0.05)
+            return {"speed": 1}
+
+        variable = self._variable(slow, interval=0.1)
+        self._start(variable)
+        self.assertTrue(wait_for(lambda: len(variable.reads) > 5))
+        self.assertAlmostEqual((variable.reads[5] - variable.reads[0]) / 5, 0.1, delta=0.03)
+
+    def test_a_reading_longer_than_the_interval_is_reported_once(self):
+        def slow():
+            time.sleep(0.02)
+            return {"speed": 1}
+
+        variable = self._variable(slow, interval=0.01)
+        with self.assertLogs(variable.logger, level="WARNING") as logs:
+            self._start(variable)
+            self.assertTrue(self.forwarded.wait_for(4))
+        self.assertEqual(len(logs.output), 1, logs.output)
+        self.assertIn("The interval", logs.output[0])
+
+    def test_it_is_ready_as_soon_as_it_is_read(self):
+        variable = self._variable({"speed": 1}, interval=60)
+        self._start(variable)
+        self.assertTrue(variable.started.wait(TIMEOUT))
+
+    def test_the_stop_does_not_wait_for_the_interval(self):
+        variable = self._variable({"speed": 1}, interval=60)
+        thread = self._start(variable)
+        self.assertTrue(self.forwarded.wait_for(1))
+        variable.active = False
+        thread.join(timeout=1)
+        self.assertFalse(thread.is_alive())
+
+    def test_a_module_stopped_while_reading_forwards_nothing(self):
+        def stopped():
+            variable.active = False
+            return {"speed": 1}
+
+        variable = self._variable(stopped, interval=0.01)
+        variable.start()
+        self.assertEqual(self.forwarded.items, [])
+
+    def test_an_error_due_to_the_stop_is_not_reported(self):
+        """
+        The input module closes its connection while the variable module reads with it.
+        """
+        def closed():
+            variable.active = False
+            raise ConnectionError("The connection is closed.")
+
+        variable = self._variable(closed, interval=0.01)
+        with self.assertNoLogs(variable.logger, level="WARNING"):
+            variable.start()
+
+    def test_a_module_without_a_run_is_not_read(self):
+        """
+        E.g. one forwarding the messages of a broker, from the callback of its client.
+        """
+        variable = AbstractVariableModule(models.VariableModule(id="variable", module_name="inputs.test.a_1.variable"))
+        variable.start()
+        self.assertFalse(variable.started.is_set(), "It is ready once its start method returned.")
 
 
 class TestOutputModule(GlobalStateTestCase):
@@ -510,16 +835,88 @@ class TestOutputModule(GlobalStateTestCase):
         output, buffer = self._output(), self._buffer()
         first, second = _data(1), _data(2)
 
-        self.assertTrue(output._buffer(first))
-        self.assertTrue(output._buffer(second, invalid=True))
+        output._buffer_unstored([first], DestinationUnreachable("The broker does not answer."))
+        output._buffer_unstored([second], ValueError("The topic is not valid."))
 
         self.assertEqual(dict(buffer.stored), {"output_buffer": [first], "output_bin": [second]})
         self.assertIs(output._get_buffer(), first)
         self.assertIsNone(output._get_buffer(), "Invalid data is never handed back.")
 
+    def test_a_module_collecting_data_objects_buffers_all_it_could_not_store(self):
+        output, buffer = self._output(), self._buffer()
+        batch = [_data(1), _data(2), _data(3)]
+        output._buffer_unstored(batch, DestinationUnreachable("The database does not answer."))
+        self.assertEqual(buffer.stored["output_buffer"], batch)
+
+    def test_data_whose_destination_is_not_reachable_is_buffered_as_it_arrived(self):
+        """
+        Whatever _run did to it before: it is stored with the next attempt.
+        """
+        class Emptying(_Output):
+            def _run(self, data: models.Data):
+                data.fields.pop("value")
+                raise DestinationUnreachable("The server does not answer.")
+
+        self.patch_config(RETRY_INTERVAL=60)
+        output, buffer = self._output(cls=Emptying), self._buffer()
+        output.run(_data(1))
+        self.assertTrue(wait_for(lambda: self._buffered(buffer) == [1]), buffer.stored)
+
+    def test_data_which_can_not_be_stored_goes_to_the_bin_and_is_not_tried_again(self):
+        self.patch_config(RETRY_INTERVAL=0.01)
+        output, buffer = self._output(), self._buffer()
+        output.failing = {1}
+
+        with self.assertLogs(output.logger, level="ERROR") as logs:
+            for value in (1, 2, 3):
+                output.run(_data(value))
+            self.assertTrue(output.received.wait_for(2))
+            self.assertFalse(output.received.wait_for(3, timeout=0.2))
+
+        self.assertEqual(len(logs.output), 1, "It was tried again.")
+        self.assertEqual([data.fields["value"] for data in buffer.stored["output_bin"]], [1])
+        self.assertEqual(self._buffered(buffer), [])
+
+    def test_data_is_tried_again_if_the_module_has_not_connected_yet(self):
+        """
+        The data is processed once the start took too long, and fails as there is no connection - not due to the data.
+        """
+        self.patch_config(RETRY_INTERVAL=60, START_TIMEOUT=0)
+        output, buffer = self._output(ready=False), self._buffer()
+        output.failing = {1}
+        output.run(_data(1))
+        self.assertTrue(wait_for(lambda: self._buffered(buffer) == [1]), buffer.stored)
+
+    def test_data_which_could_not_be_stored_is_an_error(self):
+        output, _ = self._unreachable(retry_interval=60)
+        with self.assertLogs(output.logger, level="ERROR") as logs:
+            output.run(_data(1))
+            self.assertTrue(wait_for(lambda: _totals("output")["errors"] == 1))
+        self.assertIn("The broker does not answer.", logs.output[0])
+        self.assertEqual(_totals("output")["processed"], 0)
+
+    def test_the_loss_of_data_is_reported_once_until_data_is_stored_again(self):
+        output = self._output(cls=_Unreachable, buffered=False)
+
+        def lost(count: int) -> int:
+            """Sends the data objects, and returns how often their loss was reported."""
+            errors = _totals("output")["errors"]
+            with self.assertLogs(output.logger, level="ERROR") as logs:
+                for value in range(count):
+                    output.run(_data(value))
+                self.assertTrue(wait_for(lambda: _totals("output")["errors"] == errors + count))
+            return sum("lost" in line for line in logs.output)
+
+        self.assertEqual(lost(3), 1)
+        output.reachable = True
+        output.run(_data(1))
+        self.assertTrue(output.received.wait_for(1))
+        output.reachable = False
+        self.assertEqual(lost(2), 1)
+
     def test_without_a_buffer_nothing_is_buffered(self):
         output = self._output()
-        self.assertFalse(output._buffer(_data(1)))
+        output._buffer_unstored([_data(1)], DestinationUnreachable("The broker does not answer."))
         self.assertIsNone(output._get_buffer())
 
     def test_a_failing_buffer_is_reported(self):
@@ -542,7 +939,7 @@ class TestOutputModule(GlobalStateTestCase):
             with self.subTest(cls.__name__):
                 self._buffer(cls)
                 with self.assertLogs(output.logger, level="ERROR") as logs:
-                    self.assertFalse(output._buffer(_data(1)))
+                    output._buffer_unstored([_data(1)], ValueError("The topic is not valid."))
                     self.assertIsNone(output._get_buffer())
                 self.assertEqual(len(logs.output), 2)
                 self.assertIn("Disk full.", logs.output[0])
@@ -552,8 +949,8 @@ class TestOutputModule(GlobalStateTestCase):
         buffer, output = self._buffer(_AsyncBuffer), self._output()
         first, second = _data(1), _data(2)
 
-        self.assertTrue(output._buffer(first))
-        self.assertTrue(output._buffer(second, invalid=True))
+        output._buffer_unstored([first], DestinationUnreachable("The broker does not answer."))
+        output._buffer_unstored([second], ValueError("The topic is not valid."))
 
         self.assertEqual(dict(buffer.stored), {"output_buffer": [first], "output_bin": [second]})
         self.assertIs(output._get_buffer(), first)
@@ -569,17 +966,16 @@ class TestOutputModule(GlobalStateTestCase):
         self.assertTrue(output.received.wait_for(3))
         self.assertEqual(output.received.items, [1, 2, 3])
 
-    def test_an_async_run_awaits_the_buffer(self):
+    def test_data_an_async_run_can_not_store_is_buffered(self):
         class AsyncOutput(_Output):
             async def _run(self, data: models.Data):
-                if not await self._buffer_async(data=data, invalid=True):
-                    raise ConnectionError("Could not buffer the data.")
-                self.received.append(data.fields["value"])
+                await asyncio.sleep(0)
+                raise ValueError("The topic is not valid.")
 
         buffer, output = self._buffer(_AsyncBuffer), self._output(cls=AsyncOutput)
         output.run(_data(1))
 
-        self.assertTrue(output.received.wait_for(1))
+        self.assertTrue(wait_for(lambda: buffer.stored["output_bin"]))
         self.assertEqual([data.fields["value"] for data in buffer.stored["output_bin"]], [1])
         self.assertEqual(buffer.threads, {"Loop_buffer"})
 
@@ -587,8 +983,8 @@ class TestOutputModule(GlobalStateTestCase):
         buffer, output = self._buffer(), self._output(buffered=False)
         buffer.stored["output_buffer"] = [_data(1)]
 
-        self.assertFalse(output._buffer(_data(2)))
-        self.assertFalse(output._buffer(_data(3), invalid=True))
+        output._buffer_unstored([_data(2)], DestinationUnreachable("The broker does not answer."))
+        output._buffer_unstored([_data(3)], ValueError("The topic is not valid."))
         self.assertIsNone(output._get_buffer())
 
         self.assertEqual([data.fields["value"] for data in buffer.stored["output_buffer"]], [1])
@@ -602,6 +998,81 @@ class TestOutputModule(GlobalStateTestCase):
 
         self.assertTrue(output.received.wait_for(3))
         self.assertEqual(output.received.items, [1, 2, 3])
+
+    def _unreachable(self, retry_interval: float) -> tuple["_Unreachable", Buffer]:
+        """
+        :param retry_interval: The seconds until the output tries the buffered data again.
+        :returns: A buffered output whose destination is down, and its buffer.
+        """
+        self.patch_config(RETRY_INTERVAL=retry_interval)
+        return self._output(cls=_Unreachable), self._buffer()
+
+    def _buffered(self, buffer: Buffer) -> list[int]:
+        return [data.fields["value"] for data in buffer.stored["output_buffer"]]
+
+    def test_a_destination_which_is_down_is_left_alone_for_the_retry_interval(self):
+        output, buffer = self._unreachable(retry_interval=60)
+
+        output.run(_data(1))
+
+        self.assertTrue(output.attempts.wait_for(1))
+        self.assertFalse(output.attempts.wait_for(2, timeout=0.3), "It was tried again at once.")
+        self.assertEqual(self._buffered(buffer), [1])
+
+    def test_new_data_is_taken_from_the_inbox_while_the_destination_is_down(self):
+        output, buffer = self._unreachable(retry_interval=60)
+
+        for value in (1, 2, 3):
+            output.run(_data(value))
+
+        self.assertTrue(wait_for(lambda: self._buffered(buffer) == [1, 2, 3]), self._buffered(buffer))
+        self.assertEqual(len(output.inbox), 0)
+
+    def test_the_buffered_data_is_tried_again_after_the_retry_interval(self):
+        output, _ = self._unreachable(retry_interval=0.05)
+
+        output.run(_data(1))
+
+        self.assertTrue(output.attempts.wait_for(2), "It was not tried again without new data.")
+        output.reachable = True
+        self.assertTrue(output.received.wait_for(1))
+        self.assertEqual(output.received.items, [1])
+
+    def test_the_buffered_data_is_stored_as_soon_as_new_data_could_be_stored(self):
+        output, buffer = self._unreachable(retry_interval=60)
+        for value in (1, 2):
+            output.run(_data(value))
+        self.assertTrue(wait_for(lambda: self._buffered(buffer) == [1, 2]), self._buffered(buffer))
+
+        output.reachable = True
+        output.run(_data(3))
+
+        self.assertTrue(output.received.wait_for(3), "The buffered data waited for the retry interval.")
+        self.assertEqual(output.received.items, [3, 1, 2])
+
+    def test_data_an_async_run_can_not_deliver_is_not_tried_again_at_once_either(self):
+        class AsyncUnreachable(_Unreachable):
+            async def _run(self, data: models.Data):
+                self.attempts.append(data.fields["value"])
+                raise DestinationUnreachable("The broker does not answer.")
+
+        self.patch_config(RETRY_INTERVAL=60)
+        self._buffer()
+        output = self._output(cls=AsyncUnreachable)
+
+        output.run(_data(1))
+
+        self.assertTrue(output.attempts.wait_for(1))
+        self.assertFalse(output.attempts.wait_for(2, timeout=0.3), "It was tried again at once.")
+
+    def test_data_buffered_since_the_inbox_was_full_is_stored_without_waiting(self):
+        self.patch_config(RETRY_INTERVAL=60)
+        output, _ = self._output(), self._buffer()
+
+        output._inbox_full(_data(1))
+        output._start_consumers()
+
+        self.assertTrue(output.received.wait_for(1), "A full inbox says nothing about the destination.")
 
     def test_data_is_buffered_when_the_inbox_is_full(self):
         self.patch_config(STOP_LIMIT=2)

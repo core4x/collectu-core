@@ -5,7 +5,6 @@ import json
 import os
 import types
 import unittest
-from unittest import mock
 
 # Internal imports.
 from test.helpers import GlobalStateTestCase, JSONSCHEMA_AVAILABLE, assert_matches_its_schema
@@ -66,11 +65,11 @@ def _field(key, value, **flags) -> types.SimpleNamespace:
 
 
 def _user_input(fields, **configuration) -> types.SimpleNamespace:
-    """A user input module as the masks read it: its configuration, and a `_dyn` that hands back what it is given."""
+    """A user input module as the masks read it: its configuration, and parameters without dynamic variables."""
     return types.SimpleNamespace(
         configuration=types.SimpleNamespace(module_name="inputs.general.user_input_1.variable", fields=fields,
                                             **configuration),
-        _dyn=lambda input_data, data_type=None: input_data)
+        dyn_parameter=lambda name, of: getattr(of, name))
 
 
 @unittest.skipUnless(api_available, "The interface submodule or FastAPI is not available.")
@@ -195,16 +194,21 @@ class TestUserInputUser(GlobalStateTestCase):
         self.assertEqual(data.fields, {"decision": "approved"})
         self.assertEqual(user, {"username": "admin", "authenticated": True})
 
-    def test_a_hub_account_is_asked_for_its_name_only_where_a_module_needs_it(self):
-        self._as(auth._identity(username="", held=("app:read",), unrestricted=False, authentication_required=True,
-                                owner_id="owner", hub_token="hub-token"))
-        with mock.patch.object(user_input, "hub_username", return_value="max@bau.de") as hub_username:
-            self._send("does_not_ask")
-            hub_username.assert_not_called()
-            self._send("asks")
-        hub_username.assert_called_once_with("hub-token")
+    def test_a_hub_account_is_named_only_where_a_module_needs_it(self):
+        self._as(auth._identity(username="max@bau.de", held=("app:read",), unrestricted=False,
+                                authentication_required=True, owner_id="owner", hub_token="hub-token"))
+        self._send("does_not_ask")
+        self._send("asks")
         self.assertEqual(self.asks.received[0][1], {"username": "max@bau.de", "authenticated": True})
         self.assertEqual(len(self.does_not_ask.received), 1)
+
+    def test_a_module_which_takes_no_input_is_named_rather_than_failing(self):
+        self._as(auth._identity(username="admin", held=(), unrestricted=True, authentication_required=True))
+        self.put("output", types.SimpleNamespace())
+        response = self.client.post("/api/v1/user_input", json={"module_id": "output", "measurement": "m",
+                                                                 "fields": {}, "tags": {}})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json(), {"detail": "Module output takes no user input."})
 
     def test_without_authentication_the_user_is_unknown(self):
         self._as(auth._identity(username="", held=(), unrestricted=True, authentication_required=False))

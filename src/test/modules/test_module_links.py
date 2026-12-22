@@ -136,7 +136,7 @@ class TestCallLinks(GlobalStateTestCase):
 
     def test_a_module_which_was_removed_is_reported_once(self):
         """
-        Such a module is stuck in a loop of its own, so it went on passing data on: an error for every data object.
+        Such a module is stuck in a loop of its own and goes on passing data on.
         """
         self._target()
         source = self._source()

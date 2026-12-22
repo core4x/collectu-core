@@ -23,8 +23,8 @@ Give the fleet manager the repository of the Application Package. It finds the c
 the image through the component it installs, pinned to the digest the release built.
 
 The parameters of `margo.yaml`, the environment of `compose.yaml` and `chart/values.yaml` are generated together from
-one table, so a setting added to `settings.ini` belongs in all three. Every setting is a parameter; four more
-(service type, node port, storage size and storage class) are for Kubernetes alone.
+one table, so a setting added to `src/utils/default_settings.py` belongs in it as well. Every setting is a parameter;
+four more (service type, node port, storage size and storage class) are for Kubernetes alone.
 
 Both components report health from `/healthz` of the API, or - with the API switched off - from Collectu's process,
 and allow five minutes for the first start, which clones the interface and installs the modules' requirements. The

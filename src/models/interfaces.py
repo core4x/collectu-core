@@ -1,12 +1,16 @@
 """
 Models used for interfaces and similar things.
 """
+import copy
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 # Internal imports.
 from models.serialization import to_json
+
+_UNCHANGEABLE = frozenset({str, int, float, bool, type(None), bytes, datetime})
+"""The types whose values can be shared between copies. Compared exactly: a class derived from one may be changeable."""
 
 
 @dataclass
@@ -41,6 +45,27 @@ class Data:
         """
         return to_json({"measurement": self.measurement, "fields": self.fields, "time": self.time, "tags": self.tags},
                        **kwargs)
+
+    def __deepcopy__(self, memo: dict) -> "Data":
+        """
+        What copy.deepcopy(data) returns, which is called for every link an object passes. The same copy as python makes
+        by itself, but numbers, texts and the like are taken over without copying them one by one.
+
+        :param memo: What was copied already, by the id of the original.
+        :returns: The copy, including what a module set on the object besides its keys.
+        """
+        copied = self.__class__.__new__(self.__class__)
+        memo[id(self)] = copied
+        for name, value in self.__dict__.items():
+            if type(value) in _UNCHANGEABLE:
+                copied.__dict__[name] = value
+            elif type(value) is dict and id(value) not in memo:
+                values = copied.__dict__[name] = memo[id(value)] = {}
+                for key, item in value.items():
+                    values[key] = item if type(item) in _UNCHANGEABLE else copy.deepcopy(item, memo)
+            else:
+                copied.__dict__[name] = copy.deepcopy(value, memo)
+        return copied
 
 
 @dataclass

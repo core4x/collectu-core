@@ -333,8 +333,7 @@ class TestGitAccessToken(_RepositoryTestCase):
     def test_a_path_with_spaces_reaches_ssh_as_one_file(self):
         """
         UserKnownHostsFile takes a list of files separated by spaces. Quoted for the shell alone, the known hosts of an
-        installation in 'Collectu GitHub' reached ssh as two files that do not exist, and with strict checking no host
-        was known at all: "No ED25519 host key is known for github.com".
+        installation in 'Collectu GitHub' would reach ssh as two files that do not exist.
         """
         _write(os.path.join(self.installation, "git_access_token.txt"), "-----BEGIN OPENSSH PRIVATE KEY-----\n")
         known_hosts = os.path.join(self.base, "Collectu GitHub", "security", "github_known_hosts")
@@ -396,17 +395,160 @@ class TestUpdateApp(_RepositoryTestCase):
         self.assertEqual(_read(os.path.join(self.installation, "configuration", "press.yml")), "[]\n")
         self.assertEqual(self._stashes(), [])
 
+    def _path(self, *names: str) -> str:
+        return os.path.join(self.installation, *names)
+
+    def _status(self) -> list[str]:
+        """What git reports as changed in the installation, e.g. ' M README.md'."""
+        return subprocess.run(["git", "status", "--short", "--untracked-files=all"], cwd=self.installation, check=True,
+                              capture_output=True, text=True).stdout.splitlines()
+
     def test_local_changes_which_conflict_stay_stashed(self):
+        """
+        The file is the one of the new version, without conflict markers, and everything else is put back.
+        """
         self.change_upstream()
         self.release()
-        _write(os.path.join(self.installation, "src", "main.py"), "# Changed here.\n")
+        _write(self._path("src", "main.py"), "# Changed here.\n")
+        _write(self._path("README.md"), "Collectu, as configured here.\n")
+        _write(self._path("notes.txt"), "Not part of the repository.\n")
+        _write(self._path("settings.ini"), "[env]\nlocal_admin_password = secret\n")
 
         with self.assertLogs(utils.updater.logger, level="WARNING") as logs:
-            utils.updater.update_app()
+            message = utils.updater.update_app()
 
-        self.assertIn("They remain stashed.", "\n".join(logs.output))
+        self.assertEqual(_read(self._path("src", "main.py")), "# Version 2.\n")
+        self.assertEqual(self._status(), [" M README.md", "?? notes.txt"])
+        self.assertEqual(_read(self._path("README.md")), "Collectu, as configured here.\n")
+        for text in (message, "\n".join(logs.output)):
+            self.assertIn("remain stashed", text)
+            self.assertIn("src/main.py", text)
+        self.assertTrue(message.startswith("Successfully updated. 1 new commit(s) applied."), message)
+        self.restart.assert_called_once_with()
+
         self.assertEqual(len(self._stashes()), 1)
         self.assertIn("auto-update", self._stashes()[0])
+        self.assertEqual(_git(self.installation, "show", "stash@{0}:src/main.py"), "# Changed here.")
+        stashed = _git(self.installation, "stash", "show", "--include-untracked", "--name-only")
+        self.assertNotIn("settings.ini", stashed, "The settings stay where they are during the update.")
+        self.assertIn("secret", _read(self._path("settings.ini")))
+
+    def test_an_untracked_file_the_new_version_brings_as_well_stays_stashed(self):
+        _write(os.path.join(self.upstream, "notes.txt"), "Part of the repository.\n")
+        self.change_upstream()
+        self.release()
+        _write(self._path("notes.txt"), "Not part of the repository.\n")
+        _write(self._path("other.txt"), "Not part of the repository either.\n")
+
+        with self.assertLogs(utils.updater.logger, level="WARNING"):
+            message = utils.updater.update_app()
+
+        self.assertEqual(_read(self._path("notes.txt")), "Part of the repository.\n")
+        self.assertEqual(self._status(), ["?? other.txt"])
+        self.assertIn("notes.txt", message)
+        self.assertEqual(len(self._stashes()), 1)
+
+    def test_changes_to_a_file_the_new_version_removes_are_kept(self):
+        """
+        As with the settings file, which used to be part of the repository.
+        """
+        os.remove(os.path.join(self.upstream, "README.md"))
+        self.change_upstream()
+        self.release()
+        _write(self._path("README.md"), "Collectu, as configured here.\n")
+
+        with self.assertLogs(utils.updater.logger, level="WARNING"):
+            utils.updater.update_app()
+
+        self.assertEqual(_read(self._path("README.md")), "Collectu, as configured here.\n")
+        self.assertEqual(self._status(), ["?? README.md"])
+
+    def test_a_conflict_left_in_the_repository_does_not_block_the_update(self):
+        """
+        Git stashes nothing as long as there is one.
+        """
+        os.remove(os.path.join(self.upstream, "README.md"))
+        self.change_upstream()
+        _write(self._path("README.md"), "Collectu, as configured here.\n")
+        _git(self.installation, "fetch", "--quiet")
+        _git(self.installation, "stash", "push")
+        _git(self.installation, "reset", "--hard", "origin/main")
+        subprocess.run(["git", "stash", "pop"], cwd=self.installation, capture_output=True)
+        self.assertEqual(self._status(), ["DU README.md"])
+        self.change_upstream("# Version 3.\n")
+        self.release()
+
+        self.assertEqual(self._update(), "Successfully updated. 1 new commit(s) applied.")
+
+        self.assertEqual(_read(self._path("src", "main.py")), "# Version 3.\n")
+        self.assertEqual(_read(self._path("README.md")), "Collectu, as configured here.\n")
+
+    def _release_which_can_not_be_installed(self):
+        """
+        Release a version git fails on after it has written some of its files: one of them needs a filter, which does
+        not work here.
+        """
+        _write(os.path.join(self.upstream, ".gitattributes"), "zz.txt filter=broken\n")
+        _write(os.path.join(self.upstream, "src", "added", "module.py"), "# Added.\n")
+        _write(os.path.join(self.upstream, "zz.txt"), "Can not be written.\n")
+        self.change_upstream()
+        self.release()
+        _git(self.installation, "config", "filter.broken.smudge", "false")
+        _git(self.installation, "config", "filter.broken.required", "true")
+
+    def test_an_update_which_fails_leaves_the_installation_as_it_was(self):
+        self._release_which_can_not_be_installed()
+        _write(self._path("README.md"), "Collectu, as configured here.\n")
+        _write(self._path("notes.txt"), "Not part of the repository.\n")
+        _write(self._path("settings.ini"), "[env]\nlocal_admin_password = secret\n")
+        installed = _git(self.installation, "rev-parse", "HEAD")
+
+        with self.assertLogs(utils.updater.logger, level="ERROR"):
+            message = utils.updater.update_app()
+
+        self.assertTrue(message.startswith("Update failed: "), message)
+        self.restart.assert_not_called()
+        self.assertEqual(_git(self.installation, "rev-parse", "HEAD"), installed)
+        self.assertEqual(_read(self._path("src", "main.py")), "# Version 1.\n")
+        self.assertEqual(self._status(), [" M README.md", "?? notes.txt"], "Nothing of the new version is left.")
+        self.assertEqual(_read(self._path("README.md")), "Collectu, as configured here.\n")
+        self.assertEqual(_read(self._path("notes.txt")), "Not part of the repository.\n")
+        self.assertIn("secret", _read(self._path("settings.ini")))
+        self.assertEqual(self._stashes(), [])
+
+    def test_an_update_which_fails_leaves_a_stash_of_the_user_alone(self):
+        self._release_which_can_not_be_installed()
+        _write(self._path("README.md"), "Work in progress.\n")
+        _git(self.installation, "stash", "push", "--message", "the user's own")
+
+        with self.assertLogs(utils.updater.logger, level="ERROR"):
+            utils.updater.update_app()
+
+        self.assertEqual(self._status(), [])
+        self.assertEqual(_read(self._path("src", "main.py")), "# Version 1.\n")
+        self.assertIn("the user's own", self._stashes()[0])
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() != 0, "Root may remove every file.")
+    def test_local_changes_which_can_not_all_be_moved_into_the_stash_are_put_back(self):
+        """
+        A file which can not be removed, as one another process has opened on Windows: git has stashed the changes by
+        then, and removed a part of them.
+        """
+        self.change_upstream()
+        self.release()
+        _write(self._path("README.md"), "Collectu, as configured here.\n")
+        _write(self._path("a.txt"), "Can be removed.\n")
+        _write(self._path("held", "b.txt"), "Can not be removed.\n")
+        os.chmod(self._path("held"), 0o555)
+        self.addCleanup(os.chmod, self._path("held"), 0o755)
+
+        with self.assertLogs(utils.updater.logger, level="ERROR"):
+            message = utils.updater.update_app()
+
+        self.assertTrue(message.startswith("Update failed: "), message)
+        self.restart.assert_not_called()
+        self.assertEqual(self._status(), [" M README.md", "?? a.txt", "?? held/b.txt"])
+        self.assertEqual(_read(self._path("src", "main.py")), "# Version 1.\n")
 
     def test_a_stash_of_the_user_is_left_alone(self):
         """
@@ -726,8 +868,119 @@ class TestInterfaceSubmodule(_RepositoryTestCase):
             utils.updater.update_app()
 
         self.assertEqual(_read(os.path.join(self.installation, "src", "interface", "app.py")), "# Interface 2.\n")
-        self.assertIn("Updating app and submodules...", "\n".join(logs.output))
+        self.assertIn("Updating the interface...", "\n".join(logs.output))
         self.restart.assert_called_once_with()
+
+    def test_the_app_is_updated_even_if_its_interface_can_not_be(self):
+        """
+        With a git access token which has expired, say. The interface follows with a later update.
+        """
+        _git(self.installation, "submodule", "--quiet", "update", "--init")
+        self._token()
+        interface = os.path.join(self.installation, "src", "interface", "app.py")
+        for version in (2, 3):
+            _write(os.path.join(self.interface, "app.py"), f"# Interface {version}.\n")
+            self.commit(self.interface, f"Interface commit {version}.")
+            _git(os.path.join(self.upstream, "src", "interface"), "pull", "--quiet", "origin", "main")
+            self.change_upstream(f"# Version {version}.\n")
+            self.release(f"v1.{version}.0")
+            if version == 2:
+                os.rename(self.interface, self.interface + "_unreachable")
+            with self.assertLogs(utils.updater.logger, level="INFO") as logs:
+                message = utils.updater.update_app()
+
+            self.assertEqual(_read(os.path.join(self.installation, "src", "main.py")), f"# Version {version}.\n")
+            self.assertTrue(message.startswith("Successfully updated. 1 new commit(s) applied."), message)
+            if version == 2:
+                self.assertEqual(_read(interface), "# Interface 1.\n")
+                self.assertIn("The interface could not be updated", message)
+                self.assertIn("The interface could not be updated", "\n".join(logs.output))
+                self.restart.assert_called_once_with()
+                os.rename(self.interface + "_unreachable", self.interface)
+            else:
+                self.assertEqual(_read(interface), "# Interface 3.\n")
+                self.assertNotIn("could not", message)
+
+    def _outdated_interface(self) -> str:
+        """
+        An installation on the latest commit, which still has the interface of the one before.
+
+        :returns: The path of a file of the interface.
+        """
+        _git(self.installation, "submodule", "--quiet", "update", "--init")
+        _write(os.path.join(self.interface, "app.py"), "# Interface 2.\n")
+        self.commit(self.interface, "Second interface commit.")
+        _git(os.path.join(self.upstream, "src", "interface"), "pull", "--quiet", "origin", "main")
+        self.commit(self.upstream, "Updated the interface.")
+        _git(self.installation, "pull", "--quiet", "--no-recurse-submodules")
+        path = os.path.join(self.installation, "src", "interface", "app.py")
+        self.assertEqual(_read(path), "# Interface 1.\n")
+        return path
+
+    def test_an_outdated_interface_is_updated_though_the_app_is_up_to_date(self):
+        """
+        As after an update which could not update the interface.
+        """
+        path = self._outdated_interface()
+        self._token()
+
+        with self.assertLogs(utils.updater.logger, level="INFO"):
+            message = utils.updater.update_app()
+
+        self.assertEqual(_read(path), "# Interface 2.\n")
+        self.assertEqual(message, f"{config.APP_NAME} is already up-to-date. The interface was updated.")
+        self.restart.assert_called_once_with()
+
+    def test_nothing_restarts_if_the_app_and_its_interface_are_up_to_date(self):
+        _git(self.installation, "submodule", "--quiet", "update", "--init")
+        self._token()
+
+        with self.assertLogs(utils.updater.logger, level="INFO"):
+            message = utils.updater.update_app()
+
+        self.assertEqual(message, f"{config.APP_NAME} is already up-to-date.")
+        self.restart.assert_not_called()
+
+    def _assert_interface_not_updated(self, path: str):
+        with self.assertLogs(utils.updater.logger, level="ERROR") as logs:
+            message = utils.updater.update_app()
+
+        self.assertEqual(_read(path), "# Interface 1.\n")
+        self.assertTrue(message.startswith(f"{config.APP_NAME} is already up-to-date. The interface could not be "
+                                           f"updated"), message)
+        self.assertIn("The interface could not be updated", "\n".join(logs.output))
+        self.restart.assert_not_called()
+
+    def test_an_outdated_interface_which_can_not_be_reached_is_reported(self):
+        path = self._outdated_interface()
+        self._token()
+        os.rename(self.interface, self.interface + "_unreachable")
+        self._assert_interface_not_updated(path)
+
+    def test_an_outdated_interface_is_reported_without_a_token(self):
+        self._assert_interface_not_updated(self._outdated_interface())
+
+    def test_an_interface_git_does_not_update_does_not_restart_the_app(self):
+        """
+        Git answers that all went well. An app started with '--update' would restart for good.
+        """
+        path = self._outdated_interface()
+        self._token()
+        _git(self.installation, "config", "submodule.src/interface.update", "none")
+        self._assert_interface_not_updated(path)
+
+    def test_an_outdated_interface_is_updated_though_a_newer_release_is_refused(self):
+        path = self._outdated_interface()
+        self._token()
+        self.change_upstream()
+        _git(self.upstream, "tag", "--annotate", "v99.0.0", "--message", "Not signed.")
+
+        with self.assertLogs(utils.updater.logger, level="ERROR"):
+            message = utils.updater.update_app()
+
+        self.assertEqual(_read(path), "# Interface 2.\n")
+        self.assertTrue(message.startswith("Update refused: "), message)
+        self.assertEqual(_read(os.path.join(self.installation, "src", "main.py")), "# Version 1.\n")
 
 
 class TestBlockedPort22(_RepositoryTestCase):
@@ -739,8 +992,7 @@ class TestBlockedPort22(_RepositoryTestCase):
     to the clone inside the submodule, not a stand-in for it.
 
     Urls rather than paths, as `git@github.com:` is one. Git refuses a local path that does not exist before it
-    rewrites anything - so with plain paths the tests passed on Windows, whose paths carry a colon and so read as urls,
-    and failed on Linux.
+    rewrites anything.
     """
 
     def prepare_upstream(self):
@@ -843,10 +1095,19 @@ class TestRestartApplication(unittest.TestCase):
         execv.assert_called_once_with("/opt/collectu core/venv/bin/python",
                                       ["/opt/collectu core/venv/bin/python", "main.py", "--cold"])
 
+    def test_the_app_restarts_wherever_it_was_started_from(self):
+        """
+        It works in its src folder, so the path it was started with ('python src/main.py') leads nowhere any more.
+        """
+        for path in ("main.py", os.path.join("src", "main.py"), os.path.join(os.sep, "opt", "collectu", "main.py")):
+            with self.subTest(path=path):
+                execv, _ = self.restart("linux", "python", [path, "--cold"])
+                execv.assert_called_once_with("python", ["python", "main.py", "--cold"])
+
     def test_on_windows_an_argument_with_a_space_is_quoted(self):
         """
         os.execv joins the arguments to one command line there, as they are. An interpreter below a folder with a
-        space in its name was split in two, and the new process ended looking for the second half as its script.
+        space in its name would be split in two.
         """
         executable = "C:\\Program Files\\Collectu\\venv\\Scripts\\python.exe"
         execv, _ = self.restart("win32", executable, ["main.py", "-c", "my configuration.yml"])

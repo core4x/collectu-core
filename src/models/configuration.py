@@ -120,7 +120,8 @@ class Module:
     def __getattribute__(self, name):
         """
         Resolve the environment variables (`${env.NAME}`) of a parameter whenever it is read, and convert it to the type
-        of its field - every parameter but a dynamic one, which the module resolves itself (see `AbstractModule._dyn`).
+        of its field - every parameter but a dynamic one, which the module resolves itself (see
+        `AbstractModule.dyn_parameter`).
 
         Everything else is returned as it is stored: the validation of the module (see `__post_init__`) converted it to
         the type of its field already. It is read for every data object, so that takes no more than looking at it -
