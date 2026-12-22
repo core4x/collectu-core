@@ -153,8 +153,9 @@ def requirement_is_installed(package: str) -> tuple[bool, str]:
     - Requires the `packaging` library. If unavailable, always returns ``False``.
     - Supports pip-style specifiers (==, >=, <=, >, <, ~=, !=, and composites like
       'pkg>=1.0,<2.0').
+    - Supports extras ('pkg[extra]'): what they add has to be installed as well.
 
-    :param package: The requirement string (e.g. "Flask==2.0.2", "requests>=2.0").
+    :param package: The requirement string (e.g. "Flask==2.0.2", "requests>=2.0", "rfdetr[train]").
     :returns: A tuple of (satisfied, message) where satisfied is ``True`` if the
               requirement is met, and message describes the result or reason for failure.
     """
@@ -166,6 +167,25 @@ def requirement_is_installed(package: str) -> tuple[bool, str]:
     except Exception:
         return False, "Malformed requirement string '{0}'.".format(package)
 
+    satisfied, message = _package_is_installed(req, package)
+    if not satisfied:
+        return False, message
+
+    for needed in _requirements_of_extras(req):
+        needed_satisfied, reason = _package_is_installed(needed, "{0}{1}".format(needed.name, needed.specifier))
+        if not needed_satisfied:
+            return False, "Requirement '{0}' is not satisfied. {1}".format(package, reason)
+    return True, message
+
+
+def _package_is_installed(req: "Requirement", package: str) -> tuple[bool, str]:
+    """
+    Checks whether the package of a requirement is installed in a version it accepts. Its extras are not looked at.
+
+    :param req: The requirement.
+    :param package: The requirement as it is named in the message.
+    :returns: A tuple of (satisfied, message), as `requirement_is_installed` returns it.
+    """
     pkg_name = req.name        # Canonical package name (without extras/specifiers).
     specifier = req.specifier  # SpecifierSet (may be empty).
 
@@ -186,6 +206,43 @@ def requirement_is_installed(package: str) -> tuple[bool, str]:
         return True, "Requirement '{0}' is satisfied (installed: {1}).".format(package, installed_version)
 
     return False, "Requirement '{0}' is not satisfied (installed: {1}).".format(package, installed_version)
+
+
+def _requirements_of_extras(req: "Requirement") -> list["Requirement"]:
+    """
+    What the extras of a requirement add on this system, as the installed packages declare it.
+
+    The packages added may be required with extras themselves, which are followed as far as the packages are installed.
+    What a package requires without an extra is left out, since it was installed along with the package. An extra the
+    package does not have adds nothing.
+
+    :param req: The requirement. Its package has to be installed.
+    :returns: The requirements. Empty for a requirement without extras.
+    """
+    added: list[Requirement] = []
+    followed: set[tuple[str, str]] = set()
+    waiting = [req]
+    while waiting:
+        current = waiting.pop()
+        for extra in sorted(current.extras):
+            if (current.name, extra) in followed:
+                continue
+            followed.add((current.name, extra))
+            try:
+                declared = importlib.metadata.requires(current.name) or []
+            except importlib.metadata.PackageNotFoundError:
+                continue
+            for line in declared:
+                try:
+                    needed = Requirement(line)
+                except Exception:
+                    # Old packages may declare what is no valid requirement. The installer decides what to do with it.
+                    continue
+                if (needed.marker is not None and needed.marker.evaluate({"extra": extra})
+                        and not needed.marker.evaluate({"extra": ""})):
+                    added.append(needed)
+                    waiting.append(needed)
+    return added
 
 
 def installer_commands(package: str) -> list[tuple[str, list[str]]]:

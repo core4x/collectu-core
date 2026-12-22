@@ -7,6 +7,7 @@ import importlib
 import os
 import subprocess
 import sys
+import tempfile
 import types
 import typing
 import unittest
@@ -415,7 +416,7 @@ class TestRequirementIsInstalled(unittest.TestCase):
     def test_an_installed_requirement_is_satisfied(self):
         import requests
         for requirement in ("requests", f"requests=={requests.__version__}", "requests>=1.0", "requests>=1.0,<999",
-                            "requests[socks]>=1.0", "Requests>=1.0"):
+                            "Requests>=1.0"):
             with self.subTest(requirement=requirement):
                 satisfied, message = utils.plugin_interface.requirement_is_installed(requirement)
                 self.assertTrue(satisfied, message)
@@ -450,6 +451,88 @@ class TestRequirementIsInstalled(unittest.TestCase):
             satisfied, message = utils.plugin_interface.requirement_is_installed("requests")
         self.assertFalse(satisfied)
         self.assertIn("'packaging' library is not installed", message)
+
+
+class TestRequirementWithExtras(unittest.TestCase):
+    """
+    A requirement with extras (`package[extra]`) is only met if what the extras add is installed as well.
+    """
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        patcher = mock.patch.object(sys, "path", [self.folder, *sys.path])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def install(self, name: str, version: str, *requires: str):
+        """
+        Install a package without any code, which only has the metadata an installer writes.
+
+        :param name: The name of the package.
+        :param version: Its version.
+        :param requires: Its requirements, as in `Requires-Dist`.
+        """
+        directory = os.path.join(self.folder, "{0}-{1}.dist-info".format(name.replace("-", "_"), version))
+        os.mkdir(directory)
+        with open(os.path.join(directory, "METADATA"), "w", encoding="utf-8") as file:
+            file.write("Metadata-Version: 2.1\nName: {0}\nVersion: {1}\n".format(name, version))
+            file.writelines("Requires-Dist: {0}\n".format(requirement) for requirement in requires)
+
+    def assert_met(self, requirement: str):
+        satisfied, message = utils.plugin_interface.requirement_is_installed(requirement)
+        self.assertTrue(satisfied, message)
+
+    def assert_not_met(self, requirement: str, reason: str):
+        satisfied, message = utils.plugin_interface.requirement_is_installed(requirement)
+        self.assertFalse(satisfied, message)
+        self.assertIn("'{0}'".format(requirement), message)
+        self.assertIn(reason, message)
+
+    def test_a_missing_package_of_the_extra_is_noticed(self):
+        self.install("collectu-detector", "1.0", 'collectu-trainer>=2; extra == "train"')
+        self.assert_met("collectu-detector==1.0")
+        self.assert_not_met("collectu-detector[train]==1.0", "'collectu-trainer' is not installed")
+        self.install("collectu-trainer", "2.1")
+        self.assert_met("collectu-detector[train]==1.0")
+
+    def test_a_package_of_the_extra_in_another_version_is_noticed(self):
+        self.install("collectu-detector", "1.0", 'collectu-trainer>=2; extra == "train"')
+        self.install("collectu-trainer", "1.9")
+        self.assert_not_met("collectu-detector[train]", "'collectu-trainer>=2' is not satisfied (installed: 1.9)")
+
+    def test_one_missing_extra_of_several_is_noticed(self):
+        self.install("collectu-detector", "1.0", 'collectu-trainer; extra == "train"', 'collectu-plot; extra == "plot"')
+        self.install("collectu-trainer", "1.0")
+        self.assert_met("collectu-detector[train]")
+        self.assert_not_met("collectu-detector[train,plot]", "'collectu-plot' is not installed")
+
+    def test_the_extras_of_a_package_of_the_extra_count_as_well(self):
+        self.install("collectu-detector", "1.0", 'collectu-metrics[boxes]; extra == "train"')
+        self.install("collectu-metrics", "1.0", 'collectu-boxes; extra == "boxes"')
+        self.assert_not_met("collectu-detector[train]", "'collectu-boxes' is not installed")
+
+    def test_extras_naming_each_other_are_followed_once(self):
+        self.install("collectu-detector", "1.0", 'collectu-detector[train]; extra == "all"',
+                     'collectu-detector[all]; extra == "train"', 'collectu-trainer; extra == "train"')
+        self.assert_not_met("collectu-detector[all]", "'collectu-trainer' is not installed")
+        self.install("collectu-trainer", "1.0")
+        self.assert_met("collectu-detector[all]")
+
+    def test_only_what_the_extra_adds_on_this_system_counts(self):
+        """
+        What a package always requires was installed along with it, and an installer skips what is meant for another
+        system. An extra the package does not have adds nothing: pip installs the package and only warns.
+        """
+        self.install("collectu-detector", "1.0", "collectu-base", 'collectu-old; python_version < "3"',
+                     'collectu-ancient; python_version < "3" and extra == "train"')
+        self.assert_met("collectu-detector[train]")
+        self.assert_met("collectu-detector[unknown]")
+
+    def test_an_extra_is_found_however_it_is_written(self):
+        self.install("collectu-detector", "1.0", 'collectu-trainer; extra == "full-train"')
+        self.assert_not_met("collectu-detector[Full_Train]", "'collectu-trainer' is not installed")
 
 
 class TestModuleRegistry(helpers.GlobalStateTestCase):
