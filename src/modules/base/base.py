@@ -464,7 +464,8 @@ class AbstractModule(ABC):
         """
         Method for starting the module. Is called by a separate thread.
         InputModules and OutputModules normally connect to a data source.
-        VariableModules start a subscription. May be implemented as either a regular or an async method.
+        VariableModules start a subscription, or read their source again and again: then, only _run is implemented (see
+        AbstractVariableModule). May be implemented as either a regular or an async method.
         All async methods of a module run on the same event loop (see ModuleEventLoop), so an async client
         created here can be used by an async _run and closed by an async stop. Tasks created here keep running
         after start returned, until the module is stopped.

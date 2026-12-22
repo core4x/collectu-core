@@ -2,12 +2,15 @@
 This is the base class of all input modules. All implemented input modules have to be derived from this class.
 The derived child class has to be named 'InputModule', 'TagModule', or 'VariableModule'.
 """
+import copy
 import time
 from abc import abstractmethod
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
 # Internal imports.
+import config
 import models
 from modules.base.base import AbstractModule, AbstractReceivingModule
 from metrics import current_flow, metrics_registry
@@ -77,9 +80,19 @@ class AbstractVariableModule(AbstractModule):
 
     to call this base initialization when implementing the VariableModule __init__.
 
+    There are two kinds of variable modules:
+
+    - One which reads its source again and again (e.g. a file or a database) implements _run, which reads it once.
+      The start method of this class calls it every `interval` seconds, see there.
+    - One which is told about new data (e.g. by the callback of an mqtt client) implements start, which subscribes to
+      it, and passes the data on with self._call_links.
+
     :param configuration: The configuration object of the variable module.
     :param input_module_instance: The instance of the parent input module if it exists.
     """
+
+    detects_changes: bool = False
+    """Does _run itself return only what changed, if `only_forward_on_change` is true? See start."""
 
     @dataclass
     class Configuration(models.VariableModule):
@@ -101,7 +114,7 @@ class AbstractVariableModule(AbstractModule):
         """
         Records throughput, timing, and error metrics around a push cycle, then forwards to links.
 
-        VariableModule implementations drive themselves via a custom start() loop instead of being
+        VariableModule implementations read their source or are told about new data instead of being
         invoked through a metrics-instrumented run() like Tag/Processor/Output modules, so this is
         the one common hook every VariableModule passes through to record its own metrics.
 
@@ -120,6 +133,98 @@ class AbstractVariableModule(AbstractModule):
             raise
         finally:
             current_flow.reset(token)
+
+    def start(self):
+        """
+        Reads the source with _run and forwards what it returns: every `interval` seconds until the module is stopped,
+        or once if the module has no parameter `interval` or it is 0. The time reading takes is part of the interval.
+
+        If the module has a parameter `only_forward_on_change` and it is true, what was read is only forwarded if its
+        fields differ from those read before. A module which knows better what changed, e.g. the rows of a table which
+        are new, sets `detects_changes` and returns only that.
+
+        An error is logged, and the source is read again after the interval.
+
+        A module which has to prepare something first (e.g. to open a camera) does so in a start method of its own, and
+        calls super().start() at its end, which only returns once the module is stopped. Async preparations are awaited
+        with self._invoke(self._method), since the start method itself has to be a regular one then.
+        """
+        if type(self)._run is AbstractVariableModule._run:
+            # The module is told about new data.
+            return
+        interval = getattr(self.configuration, "interval", 0)
+        only_changes = getattr(self.configuration, "only_forward_on_change", False) and not self.detects_changes
+        previous: list[dict[str, Any]] | None = None
+        overdue = False
+        # This method does not return until the module is stopped, so it reports the readiness itself.
+        self.started.set()
+        due = time.monotonic()
+        while self.active:
+            begin = time.monotonic()
+            try:
+                read = self._read_source()
+                if only_changes:
+                    read = list(read)
+                    fields = [data.fields for data in read]
+                    if not fields or fields == previous:
+                        read = []
+                    else:
+                        # Copied, since the module may change and return the same objects again.
+                        previous = copy.deepcopy(fields)
+                for data in read:
+                    if not self.active:
+                        return
+                    self._call_links(data)
+            except Exception as e:
+                if not self.active:
+                    # Most likely, the connection was closed since the module is stopped.
+                    return
+                self._metrics.record_error()
+                self.logger.error("Could not read the data: {0}".format(str(e)), exc_info=config.EXC_INFO)
+            if not interval:
+                return
+            due += interval
+            now = time.monotonic()
+            if now > due:
+                if not overdue:
+                    self.logger.warning("The interval of {0} s is too short, reading the data took {1:.3f} s. "
+                                        "It is read as often as possible.".format(interval, now - begin))
+                due = now
+            overdue = now >= due
+            self._stopped_within(due - now)
+
+    def _read_source(self) -> Iterator[models.Data]:
+        """
+        :returns: The data objects _run returns, one by one.
+        """
+        result = self._invoke(self._run)
+        if result is None:
+            return
+        for data in [result] if isinstance(result, (dict, models.Data)) else result:
+            yield models.Data(measurement=self.configuration.measurement, fields=data) if isinstance(data, dict) \
+                else data
+
+    def _run(self) -> dict[str, Any] | models.Data | Iterable[dict[str, Any] | models.Data] | None:
+        """
+        Reads the source once. Implemented by a module which reads its source again and again, see start.
+
+        May be declared as either a regular or an async method — both are supported:
+
+            # Synchronous:
+            def _run(self) -> dict[str, Any]:
+                return {"temperature": read_temperature()}
+
+            # Asynchronous:
+            async def _run(self) -> dict[str, Any]:
+                return {"temperature": await fetch_temperature()}
+
+        An error is not handled here but raised: it is logged, and the source is read again after the interval.
+
+        :returns: The fields of the data object to forward, which gets the measurement of the configuration. Or a data
+                  object, e.g. with tags or a time of its own. Or several of them, as a list or yielded one by one.
+                  None if there is nothing to forward.
+        """
+        raise NotImplementedError
 
 
 class AbstractTagModule(AbstractReceivingModule):

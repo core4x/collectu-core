@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest import mock
@@ -502,6 +503,224 @@ class _AsyncBuffer(Buffer):
         self.threads.add(threading.current_thread().name)
         await asyncio.sleep(0)
         return Buffer.get_buffer_data(self, module_id)
+
+
+class _Polling(AbstractVariableModule):
+    """
+    A variable module reading its source - what the test left in `readings` - again and again.
+    """
+
+    @dataclass
+    class Configuration(models.VariableModule):
+        """
+        The configuration model of the module.
+        """
+        interval: float = field(metadata=dict(description="The interval in seconds.", required=False), default=0.0)
+        only_forward_on_change: bool = field(metadata=dict(description="Only changes?", required=False), default=False)
+
+    def __init__(self, configuration):
+        super().__init__(configuration=configuration)
+        self.readings: list = []
+        """What the next calls of _run return, or raise. The last one is repeated."""
+        self.reads: list[float] = []
+        """When _run was called."""
+
+    def _run(self):
+        self.reads.append(time.monotonic())
+        reading = self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
+        if isinstance(reading, Exception):
+            raise reading
+        return reading() if callable(reading) else reading
+
+
+class TestPollingVariableModule(GlobalStateTestCase):
+    """
+    A variable module implementing _run is read every `interval` seconds, or once without an interval.
+    """
+
+    def _variable(self, *readings, cls: type[_Polling] = _Polling, **parameters) -> _Polling:
+        variable = cls(cls.Configuration(id="variable", module_name="inputs.test.polling_1.variable",
+                                         measurement="machine", **parameters))
+        variable.readings = list(readings)
+        self.put("variable", variable)
+        self.addCleanup(variable._release_event_loop)
+        self.forwarded = Received()
+        self.enterContext(mock.patch.object(AbstractModule, "_call_links",
+                                            lambda module, data: self.forwarded.append(data)))
+        return variable
+
+    def _start(self, variable: _Polling) -> threading.Thread:
+        """Starts the module on a thread of its own, as the pipeline does, and stops it when the test ends."""
+        thread = threading.Thread(target=variable._invoke, args=(variable.start,))
+        self.addCleanup(thread.join, TIMEOUT)
+        self.addCleanup(setattr, variable, "active", False)
+        thread.start()
+        return thread
+
+    def _fields(self) -> list[dict]:
+        return [data.fields for data in self.forwarded.items]
+
+    def test_without_an_interval_it_is_read_once(self):
+        variable = self._variable({"speed": 5})
+        variable.start()
+        self.assertEqual(self._fields(), [{"speed": 5}])
+        self.assertEqual(self.forwarded.items[0].measurement, "machine")
+
+    def test_it_is_read_again_after_the_interval(self):
+        variable = self._variable({"speed": 1}, {"speed": 2}, {"speed": 3}, interval=0.02)
+        self._start(variable)
+        self.assertTrue(self.forwarded.wait_for(3))
+        self.assertEqual(self._fields()[:3], [{"speed": 1}, {"speed": 2}, {"speed": 3}])
+
+    def test_a_data_object_is_forwarded_as_it_is(self):
+        data = _data(1, measurement="own")
+        self._variable(data).start()
+        self.assertIs(self.forwarded.items[0], data)
+
+    def test_several_data_objects_are_forwarded_one_by_one(self):
+        self._variable([_data(1), {"value": 2}]).start()
+        self.assertEqual(self._fields(), [{"value": 1}, {"value": 2}])
+
+    def test_a_run_may_yield_its_data_objects(self):
+        def rows():
+            yield _data(1)
+            self.assertEqual(len(self.forwarded.items), 1, "The first one waited for the second one.")
+            yield _data(2)
+
+        self._variable(rows).start()
+        self.assertEqual(self._fields(), [{"value": 1}, {"value": 2}])
+
+    def test_nothing_is_forwarded_if_there_is_nothing(self):
+        self._variable(None).start()
+        self.assertEqual(self.forwarded.items, [])
+
+    def test_only_changes_are_forwarded_if_configured(self):
+        variable = self._variable({"speed": 1}, {"speed": 1}, {"speed": 2}, None, {"speed": 2}, {"speed": 1},
+                                  {"speed": 1}, interval=0.01, only_forward_on_change=True)
+        self._start(variable)
+        self.assertTrue(wait_for(lambda: len(variable.reads) > 8))
+        self.assertEqual(self._fields(), [{"speed": 1}, {"speed": 2}, {"speed": 1}])
+
+    def test_several_data_objects_are_forwarded_again_if_one_of_them_changed(self):
+        def rows(*values):
+            return lambda: (_data(value) for value in values)
+
+        variable = self._variable(rows(1, 2), rows(1, 2), rows(1, 3), interval=0.01, only_forward_on_change=True)
+        self._start(variable)
+        self.assertTrue(wait_for(lambda: len(variable.reads) > 4))
+        self.assertEqual([fields["value"] for fields in self._fields()], [1, 2, 1, 3])
+
+    def test_a_change_within_the_same_dict_is_a_change(self):
+        class Counting(_Polling):
+            state = {"count": 0}
+
+            def _run(self):
+                self.state["count"] += 1
+                return self.state
+
+        variable = self._variable(cls=Counting, interval=0.01, only_forward_on_change=True)
+        self._start(variable)
+        self.assertTrue(self.forwarded.wait_for(3))
+
+    def test_a_module_may_detect_its_changes_itself(self):
+        # Each of the readings is a new row, although it has the same values as the one before.
+        class Rows(_Polling):
+            detects_changes = True
+
+        variable = self._variable({"speed": 1}, {"speed": 1}, None, cls=Rows, interval=0.01,
+                                  only_forward_on_change=True)
+        self._start(variable)
+        self.assertTrue(wait_for(lambda: len(variable.reads) > 4))
+        self.assertEqual(self._fields(), [{"speed": 1}, {"speed": 1}])
+
+    def test_a_module_may_have_a_read_method_of_its_own(self):
+        class Reading(_Polling):
+            def _read(self):
+                raise AssertionError("This one is not the method of the base class.")
+
+        self._variable({"speed": 5}, cls=Reading).start()
+        self.assertEqual(self._fields(), [{"speed": 5}])
+
+    def test_an_error_is_reported_and_it_is_read_again(self):
+        variable = self._variable(ConnectionError("The machine does not answer."), {"speed": 1}, interval=0.01)
+        with self.assertLogs(variable.logger, level="ERROR") as logs:
+            self._start(variable)
+            self.assertTrue(self.forwarded.wait_for(1))
+        self.assertIn("The machine does not answer.", logs.output[0])
+        self.assertEqual(_totals("variable")["errors"], 1)
+
+    def test_an_async_run_is_awaited(self):
+        class AsyncPolling(_Polling):
+            async def _run(self):
+                await asyncio.sleep(0)
+                return super()._run()
+
+        self._variable({"speed": 5}, cls=AsyncPolling).start()
+        self.assertEqual(self._fields(), [{"speed": 5}])
+
+    def test_the_time_reading_takes_is_part_of_the_interval(self):
+        def slow():
+            time.sleep(0.05)
+            return {"speed": 1}
+
+        variable = self._variable(slow, interval=0.1)
+        self._start(variable)
+        self.assertTrue(wait_for(lambda: len(variable.reads) > 5))
+        self.assertAlmostEqual((variable.reads[5] - variable.reads[0]) / 5, 0.1, delta=0.03)
+
+    def test_a_reading_longer_than_the_interval_is_reported_once(self):
+        def slow():
+            time.sleep(0.02)
+            return {"speed": 1}
+
+        variable = self._variable(slow, interval=0.01)
+        with self.assertLogs(variable.logger, level="WARNING") as logs:
+            self._start(variable)
+            self.assertTrue(self.forwarded.wait_for(4))
+        self.assertEqual(len(logs.output), 1, logs.output)
+        self.assertIn("The interval", logs.output[0])
+
+    def test_it_is_ready_as_soon_as_it_is_read(self):
+        variable = self._variable({"speed": 1}, interval=60)
+        self._start(variable)
+        self.assertTrue(variable.started.wait(TIMEOUT))
+
+    def test_the_stop_does_not_wait_for_the_interval(self):
+        variable = self._variable({"speed": 1}, interval=60)
+        thread = self._start(variable)
+        self.assertTrue(self.forwarded.wait_for(1))
+        variable.active = False
+        thread.join(timeout=1)
+        self.assertFalse(thread.is_alive())
+
+    def test_a_module_stopped_while_reading_forwards_nothing(self):
+        def stopped():
+            variable.active = False
+            return {"speed": 1}
+
+        variable = self._variable(stopped, interval=0.01)
+        variable.start()
+        self.assertEqual(self.forwarded.items, [])
+
+    def test_an_error_due_to_the_stop_is_not_reported(self):
+        """
+        The input module closes its connection while the variable module reads with it.
+        """
+        def closed():
+            variable.active = False
+            raise ConnectionError("The connection is closed.")
+
+        variable = self._variable(closed, interval=0.01)
+        with self.assertNoLogs(variable.logger, level="WARNING"):
+            variable.start()
+
+    def test_a_module_without_a_run_is_not_read(self):
+        """
+        E.g. one forwarding the messages of a broker, from the callback of its client.
+        """
+        variable = AbstractVariableModule(models.VariableModule(id="variable", module_name="inputs.test.a_1.variable"))
+        variable.start()
+        self.assertFalse(variable.started.is_set(), "It is ready once its start method returned.")
 
 
 class TestOutputModule(GlobalStateTestCase):
