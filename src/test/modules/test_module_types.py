@@ -22,7 +22,7 @@ import utils.plugin_interface
 from metrics import Flow, current_flow, metrics_registry
 from modules.base.base import AbstractModule
 from modules.base.inputs.base import AbstractInputModule, AbstractTagModule, AbstractVariableModule
-from modules.base.outputs.base import AbstractOutputModule
+from modules.base.outputs.base import AbstractOutputModule, DestinationUnreachable
 from modules.base.processors.base import AbstractProcessorModule
 from test.helpers import TIMEOUT, Buffer, GlobalStateTestCase, Received, wait_for
 
@@ -423,8 +423,8 @@ class TestProcessorModule(GlobalStateTestCase):
 
         class Unreachable(_Output):
             def _run(self, data: models.Data):
-                self._buffer(data)
                 self.received.append(data)
+                raise DestinationUnreachable("The broker does not answer.")
 
         buffer = Resolving(models.OutputModule(id="buffer", module_name="outputs.test.buffer_1", is_buffer=True))
         self.pipeline.buffer = buffer
@@ -437,7 +437,7 @@ class TestProcessorModule(GlobalStateTestCase):
 
         output.run(_data(1))
 
-        self.assertTrue(output.received.wait_for(1))
+        self.assertTrue(wait_for(lambda: buffer.stored["output_buffer"]))
         self.assertIsNone(buffer.seen)
 
 
@@ -467,8 +467,8 @@ class _Output(AbstractOutputModule):
 
 class _Unreachable(_Output):
     """
-    An output module whose destination is down until it is said to be reachable. Buffers its data meanwhile, as the
-    documentation of _run asks for.
+    An output module whose destination is down until it is said to be reachable. Says so meanwhile, as the documentation
+    of _run asks for.
     """
 
     def __init__(self, configuration):
@@ -478,10 +478,9 @@ class _Unreachable(_Output):
 
     def _run(self, data: models.Data):
         self.attempts.append(data.fields["value"])
-        if self.reachable:
-            self.received.append(data.fields["value"])
-        else:
-            self._buffer(data)
+        if not self.reachable:
+            raise DestinationUnreachable("The broker does not answer.")
+        self.received.append(data.fields["value"])
 
 
 class _AsyncBuffer(Buffer):
@@ -617,16 +616,88 @@ class TestOutputModule(GlobalStateTestCase):
         output, buffer = self._output(), self._buffer()
         first, second = _data(1), _data(2)
 
-        self.assertTrue(output._buffer(first))
-        self.assertTrue(output._buffer(second, invalid=True))
+        output._buffer_unstored([first], DestinationUnreachable("The broker does not answer."))
+        output._buffer_unstored([second], ValueError("The topic is not valid."))
 
         self.assertEqual(dict(buffer.stored), {"output_buffer": [first], "output_bin": [second]})
         self.assertIs(output._get_buffer(), first)
         self.assertIsNone(output._get_buffer(), "Invalid data is never handed back.")
 
+    def test_a_module_collecting_data_objects_buffers_all_it_could_not_store(self):
+        output, buffer = self._output(), self._buffer()
+        batch = [_data(1), _data(2), _data(3)]
+        output._buffer_unstored(batch, DestinationUnreachable("The database does not answer."))
+        self.assertEqual(buffer.stored["output_buffer"], batch)
+
+    def test_data_whose_destination_is_not_reachable_is_buffered_as_it_arrived(self):
+        """
+        Whatever _run did to it before: it is stored with the next attempt.
+        """
+        class Emptying(_Output):
+            def _run(self, data: models.Data):
+                data.fields.pop("value")
+                raise DestinationUnreachable("The server does not answer.")
+
+        self.patch_config(RETRY_INTERVAL=60)
+        output, buffer = self._output(cls=Emptying), self._buffer()
+        output.run(_data(1))
+        self.assertTrue(wait_for(lambda: self._buffered(buffer) == [1]), buffer.stored)
+
+    def test_data_which_can_not_be_stored_goes_to_the_bin_and_is_not_tried_again(self):
+        self.patch_config(RETRY_INTERVAL=0.01)
+        output, buffer = self._output(), self._buffer()
+        output.failing = {1}
+
+        with self.assertLogs(output.logger, level="ERROR") as logs:
+            for value in (1, 2, 3):
+                output.run(_data(value))
+            self.assertTrue(output.received.wait_for(2))
+            self.assertFalse(output.received.wait_for(3, timeout=0.2))
+
+        self.assertEqual(len(logs.output), 1, "It was tried again.")
+        self.assertEqual([data.fields["value"] for data in buffer.stored["output_bin"]], [1])
+        self.assertEqual(self._buffered(buffer), [])
+
+    def test_data_is_tried_again_if_the_module_has_not_connected_yet(self):
+        """
+        The data is processed once the start took too long, and fails as there is no connection - not due to the data.
+        """
+        self.patch_config(RETRY_INTERVAL=60, START_TIMEOUT=0)
+        output, buffer = self._output(ready=False), self._buffer()
+        output.failing = {1}
+        output.run(_data(1))
+        self.assertTrue(wait_for(lambda: self._buffered(buffer) == [1]), buffer.stored)
+
+    def test_data_which_could_not_be_stored_is_an_error(self):
+        output, _ = self._unreachable(retry_interval=60)
+        with self.assertLogs(output.logger, level="ERROR") as logs:
+            output.run(_data(1))
+            self.assertTrue(wait_for(lambda: _totals("output")["errors"] == 1))
+        self.assertIn("The broker does not answer.", logs.output[0])
+        self.assertEqual(_totals("output")["processed"], 0)
+
+    def test_the_loss_of_data_is_reported_once_until_data_is_stored_again(self):
+        output = self._output(cls=_Unreachable, buffered=False)
+
+        def lost(count: int) -> int:
+            """Sends the data objects, and returns how often their loss was reported."""
+            errors = _totals("output")["errors"]
+            with self.assertLogs(output.logger, level="ERROR") as logs:
+                for value in range(count):
+                    output.run(_data(value))
+                self.assertTrue(wait_for(lambda: _totals("output")["errors"] == errors + count))
+            return sum("lost" in line for line in logs.output)
+
+        self.assertEqual(lost(3), 1)
+        output.reachable = True
+        output.run(_data(1))
+        self.assertTrue(output.received.wait_for(1))
+        output.reachable = False
+        self.assertEqual(lost(2), 1)
+
     def test_without_a_buffer_nothing_is_buffered(self):
         output = self._output()
-        self.assertFalse(output._buffer(_data(1)))
+        output._buffer_unstored([_data(1)], DestinationUnreachable("The broker does not answer."))
         self.assertIsNone(output._get_buffer())
 
     def test_a_failing_buffer_is_reported(self):
@@ -649,7 +720,7 @@ class TestOutputModule(GlobalStateTestCase):
             with self.subTest(cls.__name__):
                 self._buffer(cls)
                 with self.assertLogs(output.logger, level="ERROR") as logs:
-                    self.assertFalse(output._buffer(_data(1)))
+                    output._buffer_unstored([_data(1)], ValueError("The topic is not valid."))
                     self.assertIsNone(output._get_buffer())
                 self.assertEqual(len(logs.output), 2)
                 self.assertIn("Disk full.", logs.output[0])
@@ -659,8 +730,8 @@ class TestOutputModule(GlobalStateTestCase):
         buffer, output = self._buffer(_AsyncBuffer), self._output()
         first, second = _data(1), _data(2)
 
-        self.assertTrue(output._buffer(first))
-        self.assertTrue(output._buffer(second, invalid=True))
+        output._buffer_unstored([first], DestinationUnreachable("The broker does not answer."))
+        output._buffer_unstored([second], ValueError("The topic is not valid."))
 
         self.assertEqual(dict(buffer.stored), {"output_buffer": [first], "output_bin": [second]})
         self.assertIs(output._get_buffer(), first)
@@ -676,17 +747,16 @@ class TestOutputModule(GlobalStateTestCase):
         self.assertTrue(output.received.wait_for(3))
         self.assertEqual(output.received.items, [1, 2, 3])
 
-    def test_an_async_run_awaits_the_buffer(self):
+    def test_data_an_async_run_can_not_store_is_buffered(self):
         class AsyncOutput(_Output):
             async def _run(self, data: models.Data):
-                if not await self._buffer_async(data=data, invalid=True):
-                    raise ConnectionError("Could not buffer the data.")
-                self.received.append(data.fields["value"])
+                await asyncio.sleep(0)
+                raise ValueError("The topic is not valid.")
 
         buffer, output = self._buffer(_AsyncBuffer), self._output(cls=AsyncOutput)
         output.run(_data(1))
 
-        self.assertTrue(output.received.wait_for(1))
+        self.assertTrue(wait_for(lambda: buffer.stored["output_bin"]))
         self.assertEqual([data.fields["value"] for data in buffer.stored["output_bin"]], [1])
         self.assertEqual(buffer.threads, {"Loop_buffer"})
 
@@ -694,8 +764,8 @@ class TestOutputModule(GlobalStateTestCase):
         buffer, output = self._buffer(), self._output(buffered=False)
         buffer.stored["output_buffer"] = [_data(1)]
 
-        self.assertFalse(output._buffer(_data(2)))
-        self.assertFalse(output._buffer(_data(3), invalid=True))
+        output._buffer_unstored([_data(2)], DestinationUnreachable("The broker does not answer."))
+        output._buffer_unstored([_data(3)], ValueError("The topic is not valid."))
         self.assertIsNone(output._get_buffer())
 
         self.assertEqual([data.fields["value"] for data in buffer.stored["output_buffer"]], [1])
@@ -761,11 +831,11 @@ class TestOutputModule(GlobalStateTestCase):
         self.assertTrue(output.received.wait_for(3), "The buffered data waited for the retry interval.")
         self.assertEqual(output.received.items, [3, 1, 2])
 
-    def test_an_async_run_which_buffers_its_data_is_not_tried_again_at_once_either(self):
+    def test_data_an_async_run_can_not_deliver_is_not_tried_again_at_once_either(self):
         class AsyncUnreachable(_Unreachable):
             async def _run(self, data: models.Data):
                 self.attempts.append(data.fields["value"])
-                await self._buffer_async(data)
+                raise DestinationUnreachable("The broker does not answer.")
 
         self.patch_config(RETRY_INTERVAL=60)
         self._buffer()

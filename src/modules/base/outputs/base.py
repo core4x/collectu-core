@@ -2,7 +2,7 @@
 This is the base class of all output modules. All implemented output modules have to be derived from this class.
 The derived child class has to be named 'OutputModule'.
 """
-import asyncio
+import copy
 import time
 from abc import abstractmethod
 from dataclasses import dataclass
@@ -13,6 +13,15 @@ import config
 import models
 from metrics import current_flow, metrics_registry
 from modules.base.base import AbstractReceivingModule
+from utils.logging import describe_configuration
+
+
+class DestinationUnreachable(Exception):
+    """
+    Raised by the _run of an output module if the destination can not be reached (e.g. the server does not answer). The
+    data object is fine then, and is tried again later. Any other exception says that it can not be stored at all.
+    """
+    pass
 
 
 class AbstractOutputModule(AbstractReceivingModule):
@@ -47,6 +56,8 @@ class AbstractOutputModule(AbstractReceivingModule):
         super().__init__(configuration=configuration)
         self._replay_from: float = 0.0
         """When (time.monotonic) the buffered data is tried again. Lies ahead while the destination is not reachable."""
+        self._losing_data: bool = False
+        """True once it was reported that data is lost, until data is stored again."""
 
     def _worker_count(self) -> int:
         """
@@ -80,7 +91,7 @@ class AbstractOutputModule(AbstractReceivingModule):
 
     def _replay(self) -> Optional[models.Data]:
         """
-        While the destination is not reachable, the buffered data is tried again every config.RETRY_INTERVAL seconds only.
+        While the destination is not reachable, the buffered data is tried again only every config.RETRY_INTERVAL seconds.
         The data of the inbox is taken on meanwhile: the first data object which could be stored ends the waiting.
 
         :returns: The oldest data object the module buffered before, so it is stored before the ones of the inbox. None
@@ -92,13 +103,22 @@ class AbstractOutputModule(AbstractReceivingModule):
 
     def _process(self, data: models.Data) -> None:
         """
-        Stores a data object with _run. It ends its flow.
+        Stores a data object with _run. It ends its flow. One which could not be stored is handed to the buffer module
+        as it arrived, whatever _run did to it, see _buffer_unstored.
 
         :param data: The data object.
+        :raises Exception: Re-raises any exception raised by _run.
         """
-        # Set again by _buffer, if _run can not reach the destination.
+        # Set again by _buffer_unstored, if _run can not reach the destination.
         self._replay_from = 0.0
-        self._invoke(self._run, data)
+        received = copy.deepcopy(data) if self._buffer_module() is not None else data
+        try:
+            self._invoke(self._run, data)
+        except Exception as e:
+            # Without a successful start, there is no connection yet: the data is not to blame.
+            self._buffer_unstored([received], e if self.started.is_set() else DestinationUnreachable(str(e)))
+            raise
+        self._losing_data = False
         flow = current_flow.get()
         if flow is not None:
             metrics_registry.record_end_to_end(source_id=flow.source_id, output_id=self.configuration.id,
@@ -119,79 +139,77 @@ class AbstractOutputModule(AbstractReceivingModule):
             async def _run(self, data: models.Data):
                 await async_write_to_destination(data)
 
-        When a connection error prevents the data from being stored, call self._buffer
-        with invalid=False so the data is retried once the destination is reachable again.
-        If the failure is caused by the data itself (e.g. invalid format), call self._buffer with invalid=True —
-        the data is then written to the _bin table and not retried.
-        An async _run awaits self._buffer_async instead, which takes the same arguments.
+        An error is not handled here but raised: it is logged, and the data object is handed to the buffer module if
+        this module is buffered. The exception says what happens with it then:
+
+        - DestinationUnreachable: the destination can not be reached. The data object is tried again every
+          config.RETRY_INTERVAL seconds, until it is stored.
+        - Any other exception: the data object itself can not be stored (e.g. since its format is not valid). It is kept
+          in the bin of the buffer module and not tried again.
+
+        So translate the errors of a connection, and only those:
+
+            def _run(self, data: models.Data):
+                try:
+                    self.client.send(data.to_json())
+                except ClientConnectionError as e:
+                    raise DestinationUnreachable(f"The server does not answer: {e}") from e
 
         :param data: The data object to be processed.
+        :raises DestinationUnreachable: If the destination can not be reached.
         """
-        try:
-            # Implement the custom output module logic here.
-            ...
-        except Exception as e:
-            self.logger.error("Something went wrong while trying to process data: {0}"
-                              .format(str(e)), exc_info=config.EXC_INFO)
-            # Buffer the data if the failure was caused by a connection error.
-            # Use invalid=True if the data itself is malformed, so it is not retried.
-            self._buffer(data=data, invalid=False)
+        ...
 
-    def _buffer(self, data: models.Data, invalid: bool = False) -> bool:
+    def _buffer_unstored(self, data_objects: list[models.Data], error: Exception):
         """
-        Forwards data that could not be stored to a configured buffer module.
-        Only done if the module is buffered (configuration.buffered) - which the buffer module itself never is.
+        Hands data objects which could not be stored to the buffer module, if this module is buffered. They are tried
+        again if the error is a DestinationUnreachable, and are kept in the bin of the buffer module otherwise.
 
-        If invalid is False, the destination is not reachable: the data is stored under the module's buffer key and
-        is retried by _replay every config.RETRY_INTERVAL seconds, until the destination is reachable again.
-        If invalid is True, the data is stored under the module's bin key and will not
-        be retried, since the failure is assumed to be caused by the data itself rather
-        than a connectivity problem.
+        Called with each data object whose _run failed. Only a module which collects data objects and writes several of
+        them together calls it itself, with those of a write which failed: their _run is over by then.
 
-        An async store_buffer_data is awaited on the event loop of the buffer module (see ModuleEventLoop),
-        which blocks the calling thread until it returned. An async _run therefore awaits _buffer_async instead.
-
-        :param data: The data object to be buffered.
-        :param invalid: If True, the data is written to the _bin table and not retried.
-        :returns: True if the data was successfully forwarded to the buffer, False otherwise.
+        :param data_objects: The data objects.
+        :param error: Why they could not be stored.
         """
-        if not invalid:
+        unreachable = isinstance(error, DestinationUnreachable)
+        if unreachable:
             self._replay_from = time.monotonic() + config.RETRY_INTERVAL
-        return self._store_in_buffer(data=data, invalid=invalid)
+        stored = [self._store_in_buffer(data=data, invalid=not unreachable) for data in data_objects]
+        if unreachable and not all(stored) and not self._losing_data:
+            self._losing_data = True
+            self.logger.error("The data is lost while the destination of {0} is not reachable. Use a buffer module and "
+                              "set 'buffered' to prevent this.".format(describe_configuration(self.configuration)))
+
+    def _buffer_module(self) -> Optional["AbstractOutputModule"]:
+        """
+        :returns: The module buffering the data of this one. None if there is none or this module is not buffered -
+                  which the buffer module itself never is.
+        """
+        if self.pipeline is None or not getattr(self.configuration, "buffered", False):
+            return None
+        return self.pipeline.buffer
 
     def _store_in_buffer(self, data: models.Data, invalid: bool) -> bool:
         """
-        Hands a data object to the buffer module, see _buffer.
+        Hands a data object to the buffer module.
+
+        An async store_buffer_data is awaited on the event loop of the buffer module (see ModuleEventLoop), which blocks
+        the calling thread until it returned.
 
         :param data: The data object to be buffered.
-        :param invalid: If True, the data is written to the _bin table and not retried.
-        :returns: True if the data was successfully forwarded to the buffer, False otherwise.
+        :param invalid: If True, the data object is kept in the bin and not tried again.
+        :returns: True if the buffer module stored it, False otherwise - also if there is none.
         """
         success = False
         try:
-            buffer = self.pipeline.buffer if self.pipeline is not None else None
-            if buffer and getattr(self.configuration, "buffered", False):
-                if invalid:
-                    success = buffer._invoke(buffer.store_buffer_data, self.configuration.id + "_bin", data)
-                else:
-                    success = buffer._invoke(buffer.store_buffer_data, self.configuration.id + "_buffer", data)
+            buffer = self._buffer_module()
+            if buffer is not None:
+                key = self.configuration.id + ("_bin" if invalid else "_buffer")
+                success = buffer._invoke(buffer.store_buffer_data, key, data)
         except Exception as e:
             self.logger.error("Could not store data in buffer: {0}".format(str(e)),
                               exc_info=config.EXC_INFO)
         return success
-
-    async def _buffer_async(self, data: models.Data, invalid: bool = False) -> bool:
-        """
-        The counterpart of _buffer for an async _run. See _buffer.
-
-        Calls _buffer on a thread of its own, so the event loop of this module keeps running while the buffer
-        module stores the data. Calling _buffer from an async _run blocks the event loop meanwhile instead.
-
-        :param data: The data object to be buffered.
-        :param invalid: If True, the data is written to the _bin table and not retried.
-        :returns: True if the data was successfully forwarded to the buffer, False otherwise.
-        """
-        return await asyncio.to_thread(self._buffer, data=data, invalid=invalid)
 
     def _get_buffer(self) -> Optional[models.Data]:
         """
@@ -199,16 +217,16 @@ class AbstractOutputModule(AbstractReceivingModule):
 
         Called by _replay before the next data object is taken from the inbox, so that previously
         buffered data is replayed in order before new data is processed.
-        An async get_buffer_data is awaited on the event loop of the buffer module, see _buffer.
+        An async get_buffer_data is awaited on the event loop of the buffer module, see _store_in_buffer.
 
         :returns: The oldest buffered data object, or None if no buffer is configured, the module is not
                   buffered or the buffer is empty.
         """
         data = None
         try:
-            buffer = self.pipeline.buffer if self.pipeline is not None else None
             # A module which is not buffered does not ask the buffer module for data with every data object.
-            if buffer and getattr(self.configuration, "buffered", False):
+            buffer = self._buffer_module()
+            if buffer is not None:
                 data = buffer._invoke(buffer.get_buffer_data, self.configuration.id + "_buffer")
         except Exception as e:
             self.logger.error("Could not get data from buffer: {0}".format(str(e)),
