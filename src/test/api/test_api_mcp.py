@@ -56,12 +56,13 @@ class TestMCPServer(unittest.TestCase):
                 contextlib.chdir(SRC):
             cls.api = importlib.import_module("interface.api_v1.app")
         with mock.patch.dict(os.environ, ENVIRONMENT):
-            cls.tools, cls.signed_in, cls.anonymous = asyncio.run(cls._session())
+            cls.tools, cls.signed_in, cls.anonymous, cls.reconnected = asyncio.run(cls._session())
 
     @classmethod
     async def _session(cls):
         """
-        :returns: The tools listed, and what `get_logs` answered with the local administrator's token and without one.
+        :returns: The tools listed, what `get_logs` answered with the local administrator's token and without one, and
+            the answer to a client that names a session this process never opened.
         """
 
         def asgi_client(**kwargs) -> httpx2.AsyncClient:
@@ -78,7 +79,15 @@ class TestMCPServer(unittest.TestCase):
                 logs = await signed_in.call_tool("get_logs", {}, raise_on_error=False)
             async with client({}) as anonymous:
                 refused = await anonymous.call_tool("get_logs", {}, raise_on_error=False)
-        return tools, logs, refused
+            async with asgi_client(base_url="https://testserver") as raw:
+                reconnected = await raw.post(
+                    cls.api.MCP_PREFIX + "/",
+                    headers={"Authorization": "Bearer " + token,
+                             "Accept": "application/json, text/event-stream",
+                             "Mcp-Session-Id": "0123456789abcdef0123456789abcdef",
+                             "Mcp-Protocol-Version": "2025-06-18"},
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        return tools, logs, refused, reconnected
 
     @staticmethod
     def _text(result) -> str:
@@ -104,6 +113,14 @@ class TestMCPServer(unittest.TestCase):
     def test_a_tool_called_without_a_token_is_refused_by_its_route(self):
         self.assertTrue(self.anonymous.is_error)
         self.assertIn("401", self._text(self.anonymous))
+
+    def test_a_client_goes_on_after_the_app_was_restarted(self):
+        """
+        A client that connected before a restart names a session this process never opened. A server that keeps
+        sessions answered it with 404 until it connected anew, which not every client does by itself.
+        """
+        self.assertEqual(self.reconnected.status_code, 200, self.reconnected.text)
+        self.assertIn('"get_logs"', self.reconnected.text)
 
     def test_the_logs_of_fastmcp_reach_the_handlers_of_the_app_once(self):
         """
