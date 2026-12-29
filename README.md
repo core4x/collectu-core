@@ -167,9 +167,9 @@ random data appears in the console. See
 
 ## License
 
-Collectu-core is licensed under the terms of the Sustainable Use License.
+Collectu-core is licensed under the terms of the [Collectu Core License](LICENSE.md): the Sustainable Use License 1.0 with additional permissions of Collectu GmbH.
 
-The collectu interfaces (frontend and api) are licensed under the terms of the Collectu Enterprise License.
+The collectu interfaces (frontend and api) are licensed under the terms of the [Collectu Enterprise License](https://collectu.de/en/enterprise-license).
 
 --------
 

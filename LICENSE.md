@@ -1,9 +1,53 @@
-# License
+# Collectu Core License
+
+Version 1.0, 29 December 2026
+
+SPDX identifier: `LicenseRef-Collectu-Core`
+
+This license applies to the Collectu Core and to modules of Collectu GmbH that state it.
 
 Portions of this software are licensed as follows:
 
 - All third party components incorporated into the Software are licensed under the original license
   provided by the owner of the applicable component.
+- Everything else is licensed under the Sustainable Use License below, together with the additional
+  permissions of Collectu GmbH.
+
+## Additional Permissions of Collectu GmbH
+
+Collectu GmbH, the licensor, grants the following permissions in addition to the Sustainable Use License.
+Where they go further than its limitations, these permissions prevail. In all other respects, the Sustainable
+Use License applies unchanged. Whoever receives the software from you receives their rights in it directly from
+the licensor under these terms.
+
+### Services for your customers
+
+You may install, set up, adapt, maintain and operate the software on your customers' systems as part of your
+own services, and charge a fee for this. You do not need a Collectu plan for this.
+
+This does not include charging a fee for the software itself, offering it under your own name or brand, or
+offering it to third parties as a hosted service.
+
+### Your own modules
+
+You may offer your own modules and configurations that build on the software on your own terms, including for a
+fee. This does not include the software itself or substantial parts of it. To sell them via the Collectu
+marketplace, you need the approval of Collectu GmbH as a partner; the
+[partner terms](https://collectu.de/en/partner-terms) apply.
+
+### Your own products
+
+If you have a paid Collectu plan, you may pass on the software as part of your own products, for a fee and
+under your own name or brand, under the conditions of clause 8.9 of the
+[General Terms and Conditions](https://collectu.de/en/terms-and-conditions). Whoever receives such a product may
+use the software as part of it for their own business purposes without limitation in time, and pass it on
+together with the product. This covers only the software under this license. The installed
+Interface and non-public modules also stay usable when your plan ends (clause 8.9).
+
+### Hardware
+
+If Collectu GmbH sold you hardware with the software pre-installed, you may pass on the software together with
+that hardware, also for a fee.
 
 ## Sustainable Use License
 
