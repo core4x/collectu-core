@@ -1,6 +1,6 @@
 # Collectu Core License
 
-Version 1.1, draft of 31 December 2026
+Version 1.1, 1 January 2027
 
 SPDX identifier: `LicenseRef-Collectu-Core`
 
