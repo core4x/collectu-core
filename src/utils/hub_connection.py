@@ -399,7 +399,7 @@ def send_modules(module_names: List[str] | None):
                                          json=data,
                                          allow_redirects=True,
                                          timeout=(config.DEFAULT_REQUEST_TIMEOUT, config.DEFAULT_REQUEST_TIMEOUT))
-                        response.raise_for_status()
+                        utils.resilient_session.raise_for_status(response)
                         logger.info("Successfully updated module '{0}' on {1}: {2}"
                                     .format(module_name, config.HUB_MODULES_ADDRESS,
                                             str(response.json().get("id"))))
@@ -414,7 +414,7 @@ def send_modules(module_names: List[str] | None):
                                       json=data | {"module_name": module_name},
                                       allow_redirects=True,
                                       timeout=(config.DEFAULT_REQUEST_TIMEOUT, config.DEFAULT_REQUEST_TIMEOUT))
-                    response.raise_for_status()
+                    utils.resilient_session.raise_for_status(response)
                     logger.info("Successfully created module '{0}' on {1}: {2}"
                                 .format(module_name, config.HUB_MODULES_ADDRESS, str(response.json().get("id"))))
 

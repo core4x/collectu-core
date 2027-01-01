@@ -1,6 +1,6 @@
 # Collectu Core License
 
-Version 1.0, 29 December 2026
+Version 1.1, draft of 31 December 2026
 
 SPDX identifier: `LicenseRef-Collectu-Core`
 
@@ -28,6 +28,12 @@ own services, and charge a fee for this. You do not need a Collectu plan for thi
 This does not include charging a fee for the software itself, offering it under your own name or brand, or
 offering it to third parties as a hosted service.
 
+### Results for your customers
+
+You may process your customers' data with the software on systems you operate yourself, and charge a fee for this, as
+long as your customers receive only the results, for example reports, charts or a portal of your own, and no access to
+the software itself.
+
 ### Your own modules
 
 You may offer your own modules and configurations that build on the software on your own terms, including for a
@@ -37,17 +43,25 @@ marketplace, you need the approval of Collectu GmbH as a partner; the
 
 ### Your own products
 
-If you have a paid Collectu plan, you may pass on the software as part of your own products, for a fee and
-under your own name or brand, under the conditions of clause 8.9 of the
-[General Terms and Conditions](https://collectu.de/en/terms-and-conditions). Whoever receives such a product may
-use the software as part of it for their own business purposes without limitation in time, and pass it on
-together with the product. This covers only the software under this license. The installed
-Interface and non-public modules also stay usable when your plan ends (clause 8.9).
+You may pass on the software as part of your own products, for a fee and under your own name or brand. You do not need a
+Collectu plan for this.
+
+Your own product is a machine, a plant, a device or a system of yours whose function goes substantially beyond that of
+the software. The software alone, including on a data carrier or a standard computer, is not such a product.
+
+You give whoever receives the product these terms and the license texts of the third party components, point out your
+changes to the software, and provide support and warranty for the product yourself. Whoever receives such a product may
+use the software as part of it for their own business purposes without limitation in time, and pass it on together with
+the product.
 
 ### Hardware
 
 If Collectu GmbH sold you hardware with the software pre-installed, you may pass on the software together with
 that hardware, also for a fee.
+
+### Earlier versions
+
+You may also use versions of the software published under version 1.0 of this license under this version.
 
 ## Sustainable Use License
 

@@ -64,6 +64,8 @@ class _Hub:
         self.headers = {}
         self.modules = modules or {}
         self.lists = lists or {}
+        self.refusal: _Response | None = None
+        """What the hub answers a module sent to it, instead of storing it."""
         self.requests: list[tuple] = []
         """Each request as (method, url, params or the sent json)."""
 
@@ -84,6 +86,8 @@ class _Hub:
 
     def _store(self, method: str, url: str, sent: dict):
         self.requests.append((method, url, sent))
+        if self.refusal is not None:
+            return self.refusal
         return _Response({"id": "module-id", "version": {"code": sent["code"]}})
 
     # Only json=: the hub answers a body sent as data= with 422, since it carries no Content-Type.
@@ -498,6 +502,23 @@ class TestSendModules(_HubTestCase):
         with self.assertLogs(utils.hub_connection.logger, level="ERROR") as logs:
             utils.hub_connection.send_modules(module_names=["outputs.test.missing_1"])
         self.assertIn("Could not find module: outputs.test.missing_1", logs.output[0])
+
+    def test_the_reason_the_hub_refuses_a_module_for_is_reported(self):
+        """
+        Both for a new module and for a new version of one.
+        """
+        reason = "A public module has to state its license."
+        self.hub.refusal = _Response({"detail": reason}, status_code=400)
+        older = _module("outputs.test.collector_1", "version", code="# Older code.\n")
+
+        for known in ({}, {"outputs.test.collector_1": older}):
+            with self.subTest(known=bool(known)):
+                self.hub.modules = known
+                with self.assertLogs(utils.hub_connection.logger, level="ERROR") as logs:
+                    utils.hub_connection.send_modules(module_names=["outputs.test.collector_1"])
+
+                self.assertIn("('outputs.test.collector_1'): 400 Error - " + reason, logs.output[0])
+        self.written.assert_not_called()
 
     def test_without_a_custom_module_folder_the_modules_have_to_be_named(self):
         create = self._session(self.hub)
